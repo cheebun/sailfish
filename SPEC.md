@@ -2,7 +2,7 @@
 
 Status: **approved 2026-12-11.** Decisions taken while writing that went beyond the interview are listed under [Resolved Decisions](#resolved-decisions) and marked `(P<n>)` where they apply; the owner accepted all of them, P15 with a change (cache on by default).
 Intent: [docs/intent/sailfish.md](docs/intent/sailfish.md).
-Legacy reference: the Bun/TypeScript accelerator in `../container-registry-accelerator` (not under version control, frozen). `legacy <file>` below means a file in its `src/`.
+Legacy reference: the Bun/TypeScript accelerator, now named mako (`../mako`, `github.com/cheebun/mako`). `legacy <file>` below means a file in its `src/` as of mako's `feat: init mako` commit; mako has since adopted this spec's configuration format, everything else described as legacy here still holds.
 
 ## Objective
 

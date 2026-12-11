@@ -1,7 +1,7 @@
 # Implementation Plan: sailfish V1
 
 Source spec: [SPEC.md](../SPEC.md) (approved 2026-12-11). Intent: [docs/intent/sailfish.md](../docs/intent/sailfish.md).
-Tasks: [tasks/todo.md](todo.md). Legacy reference: `../container-registry-accelerator` (read only).
+Tasks: [tasks/todo.md](todo.md). Legacy reference: `../mako` (`github.com/cheebun/mako`).
 
 ## Overview
 
