@@ -105,6 +105,19 @@ On by default (P15): when the `cache` section is absent, the defaults in K11 app
   - `blob_refs(digest, registry, repository, last_used_at, PK(digest, registry, repository))` — `registry` is the canonical key (`docker.io`), `repository` the name after G4.
 - C9 — The cache stores whatever an allowed client can pull: a blob fetched once with upstream credentials can be served to any client of any registry that asks for that digest. Acceptable because upstream credentials require client authorization (K6) and digests are not guessable (intent, accepted 2026-12-11).
 
+### Zero-copy Hits (Z)
+
+Owner requirement 2026-12-11: cache hits are sent with `sendfile(2)`, so blob bytes go from the page cache to the socket without passing through user space.
+
+- Z1 — Scope: on Linux, a cache hit (C2) from `local` storage over a plain HTTP/1.x connection, whose body (whole blob or single range) is at least 64 KiB, is sent with `sendfile`. Everything else uses the copy path: other operating systems (macOS development), `s3` storage (no file descriptor), h2c, bodies under 64 KiB, `HEAD`, cache misses (the body must be hashed, C4) and followers of an in-progress download (C6). TLS never applies: sailfish serves plain HTTP only (T1).
+- Z2 — Mechanism. hyper accepts body data only as buffers (hyperium/hyper#3026, open) and axum does not expose the socket (tokio-rs/axum#2063), so sailfish uses a placeholder protocol between the body and the connection I/O, as described in ScalWS ADR-0027 (scalws.com/docs/adr/0027-sendfile, accepted 2026-10-06):
+  - sailfish runs its own accept loop with `hyper-util` instead of `axum::serve` (graceful shutdown T3 included) and wraps each plain TCP connection in an I/O type that owns a per-connection FIFO of file regions; HTTP/1 is built with `writev(true)` so hyper queues body buffers and hands them to `poll_write_vectored` unchanged.
+  - A zero-copy body registers `(file, offset, length)` in that FIFO on first poll, then yields placeholder `Bytes` of exactly `length` bytes: slices of one static all-zero array, recognised by address.
+  - The I/O wrapper writes ordinary buffers with `writev` and replaces placeholder bytes, in order, by non-blocking `sendfile` from the front region, driven by tokio write readiness. Byte counts and order are what hyper expects, so `Content-Length`, keep-alive, pipelining and timeouts keep working.
+- Z3 — Invariant: placeholder bytes never reach the socket. A placeholder without a matching region, or `sendfile` returning 0 before the region ends (truncated file), fails the write and closes the connection. The object is opened before the response head is produced, so eviction (E4) or `sailfish cache remove` deleting it mid-send is harmless: the open descriptor keeps the data.
+- Z4 — `cache.zero_copy` (default `true`) turns Z off without a rebuild, because Z2 relies on a hyper implementation detail (its queued write strategy). The access log shows which path served each blob (`send=`, O1).
+- Z5 — Guard tests run the same cases on every platform and compare bytes with the stored object: large blob, single range, keep-alive with several responses on one connection, pipelined requests, a client that disconnects mid-body. On Linux they also assert `send=sendfile`. A body that yields placeholders without registering a region must close the connection, never send zeros. These tests are what catches a hyper change that breaks Z2.
+
 ### Automatic Cleanup (E)
 
 - E1 — Size: after each commit, and in the periodic sweep, if `SUM(size)` exceeds `max_size`, delete least recently used blobs (`last_used_at` ascending) until the total is ≤ 90 % of `max_size`.
@@ -186,6 +199,7 @@ cache:                                 # absent ⇒ these defaults (K11); `cache
     # postgres: { url: postgres://… }  # or url_file
   max_size: 10GiB                      # default
   max_age: 7d                          # default; 0 ⇒ never expire by age
+  zero_copy: true                      # default; sendfile for hits on Linux (Z)
 ```
 
 - K1 — Location: `--config <path>` (repeatable) or `SAILFISH_CONFIG` (`:`-separated list). Several files are merged by top-level key, later files replacing earlier ones (P10; the chart uses this to add its own settings to the user's file). No file given → built-in defaults: no users (anyone may pull), Appendix A registries, cache on with the K11 defaults (P15). A given file that does not exist → refuse to start.
@@ -197,12 +211,12 @@ cache:                                 # absent ⇒ these defaults (K11); `cache
 - K7 — Registry keys are lower-case `host[:port]`; two Docker Hub aliases in one file are an error; `endpoint` is an absolute `http(s)` URL without path; `direct` entries follow D3.
 - K8 — `cache`: at most one storage and one database (each defaults per K11); `max_size` is an integer with unit `B`, `KB`, `MB`, `GB`, `TB` (powers of 1000) or `KiB`, `MiB`, `GiB`, `TiB` (powers of 1024); `max_age` is `0` or an integer with `m`, `h` or `d`.
 - K9 — `listen` is `host:port` (IPv6 in brackets); `trusted_proxies` entries are IPs or CIDRs.
-- K11 — Cache defaults, used for whatever the `cache` section leaves out (owner decision 2026-12-11): storage `local` with `dir: /var/lib/sailfish/blobs`, database `sqlite` with `path: /var/lib/sailfish/cache.db`, `max_size: 10GiB`, `max_age: 7d`. `cache: false` disables caching; `cache: true` or `cache: {}` means all defaults. If the default directory cannot be created or written (e.g. the bare binary run by a normal user), startup fails with a message naming `cache.storage.local.dir` and `cache: false`. The image ships `/var/lib/sailfish` owned by 65532.
+- K11 — Cache defaults, used for whatever the `cache` section leaves out (owner decision 2026-12-11): storage `local` with `dir: /var/lib/sailfish/blobs`, database `sqlite` with `path: /var/lib/sailfish/cache.db`, `max_size: 10GiB`, `max_age: 7d`, `zero_copy: true`. `cache: false` disables caching; `cache: true` or `cache: {}` means all defaults. If the default directory cannot be created or written (e.g. the bare binary run by a normal user), startup fails with a message naming `cache.storage.local.dir` and `cache: false`. The image ships `/var/lib/sailfish` owned by 65532.
 - K10 — Removed legacy inputs: `AUTH_MODE`, `AUTH_CREDENTIALS_FILE`, `AUTH_SECRET_FILE`, `PUBLIC_ORIGIN`, `CONFIG_FILE`, `HOST`, `PORT` are not read (drop).
 
 ## Observability (O)
 
-- O1 — One access line per request at `info` (keep, extended): `access ip=<client> [via=<peer>] fam=IPv4|IPv6 user=<sub|-> method=… path=… ns=<ns|-> status=… dur=<ms>ms cat=<class> cache=<hit|miss|bypass|-> ua="…"`. `cat` ∈ `auth`, `v2ping`, `manifest`, `blob`, `tags`, `health`, `other`. `user` and `cache` are new.
+- O1 — One access line per request at `info` (keep, extended): `access ip=<client> [via=<peer>] fam=IPv4|IPv6 user=<sub|-> method=… path=… ns=<ns|-> status=… dur=<ms>ms cat=<class> cache=<hit|miss|bypass|-> send=<sendfile|copy|-> ua="…"`. `cat` ∈ `auth`, `v2ping`, `manifest`, `blob`, `tags`, `health`, `other`. `user`, `cache` and `send` (Z4; `-` for responses without a blob body) are new.
 - O2 — Client address: the TCP peer, IPv4-mapped IPv6 converted to IPv4. If the peer is in `trusted_proxies` and `X-Forwarded-For` is present, the rightmost entry (port and brackets stripped) is the client and the peer is logged as `via`; an unparsable entry falls back to the peer (keep; trust list configurable, P8).
 - O3 — Logged fields have control characters removed and are capped: method 16, path 256, ns 64, user-agent 96 characters (keep).
 - O4 — Never logged: `Authorization` headers, tokens (client or upstream), passwords, query strings, presigned URL parameters (keep).
@@ -300,6 +314,8 @@ Verified 2026-12-11 on crates.io and static.rust-lang.org; re-check when impleme
 | subtle | 2.6.1 | constant-time comparison |
 | rand | 0.10.5 | token secret |
 | tracing / tracing-subscriber | 0.1.44 / 0.3.23 | logs |
+| hyper / hyper-util | 1.13.1 / 0.1.22 | own accept loop and HTTP/1 `writev(true)` (Z2) |
+| rustix | 1.1.6 | safe `sendfile` on Linux (Z2) |
 
 Builder `rust:1.100-slim-trixie`, runtime `gcr.io/distroless/cc-debian13:nonroot`, as in `cheebun/ip`. The TLS backend for reqwest and object_store is chosen when the Dockerfile is written; it must cross-build for all six platforms (SQLite is compiled from source by sqlx, so the Debian cross GCC from `ip` is needed anyway). GitHub Actions are pinned by commit SHA.
 
@@ -320,7 +336,8 @@ helm lint --strict charts/sailfish
 ## Project Structure
 
 ```
-src/main.rs              → CLI (serve, cache remove, cache clean), startup line, shutdown
+src/main.rs              → CLI (serve, cache remove, cache clean), startup line
+src/server.rs            → accept loop, connection I/O wrapper, placeholder FIFO, sendfile, shutdown (Z, T3)
 src/lib.rs               → app(state) -> Router; re-exports for tests
 src/config.rs            → schema, file merge, *_file, validation (K)
 src/defaults.rs          → Appendix A
@@ -358,7 +375,7 @@ As in `cheebun/ip` (SPEC-helm-chart.md there): `ci.yml` runs fmt, clippy, test (
 
 - **Always:** keep A9 enforced in one place with its test; verify digests before committing (C4); fail closed on configuration errors; keep tests offline by default; verify versions before writing them down; show push, tag and visibility commands to the owner before running them.
 - **Ask first:** new configuration keys or endpoints; new runtime dependencies beyond the tech stack; changing defaults (Appendix A, timeouts, TTL); changing the token format; caching anything but blobs.
-- **Never:** forward client credentials upstream; log secrets, tokens or query strings; serve an unverified object from the cache; allow upstream credentials without client authorization; push a `latest` tag.
+- **Never:** forward client credentials upstream; log secrets, tokens or query strings; serve an unverified object from the cache; let a placeholder byte reach a socket (Z3); allow upstream credentials without client authorization; push a `latest` tag.
 
 ## Success Criteria
 
@@ -389,6 +406,8 @@ Taken while writing this spec, not covered by the interview; all accepted by the
 15. **No config file ⇒ open accelerator with defaults, cache on.** Changed by the owner from the proposed "no cache": the cache is on by default everywhere (K11), 10 GiB, 7-day `max_age`, local + SQLite; no users means anyone may pull.
 16. **Chart uses a Deployment (`Recreate` with PVCs) rather than a StatefulSet.**
 17. **`/auth/token` accepts GET and POST only.**
+
+18. **Zero-copy cache hits** (owner requirement, added after review): Z1–Z5; adds `hyper`/`hyper-util`/`rustix` as direct dependencies and replaces `axum::serve` with an own accept loop.
 
 ## Known Legacy Issues
 

@@ -6,10 +6,10 @@ Locally: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && carg
 ## Phase 1: Skeleton and cross-build (fail fast)
 
 - [ ] **Task 1: Walking skeleton + CI (Rust checks)**
-  - Description: Re-check the Tech Stack versions. Cargo project (`license = "MIT"`), `rust-toolchain.toml` (1.100.1). clap CLI: `serve` (default), `cache remove`, `cache clean` (stubs), `--config`/`SAILFISH_CONFIG`. axum router with `/healthz`, `/readyz` (always ok for now), `/v2/` → `{}`; listen `[::]:8080`; header read timeout; graceful shutdown ≤ 25 s. Link sqlx (sqlite) and reqwest now so Task 2 cross-builds them. `ci.yml` job `rust`: fmt, clippy, test; actions pinned by verified SHA.
+  - Description: Re-check the Tech Stack versions. Cargo project (`license = "MIT"`), `rust-toolchain.toml` (1.100.1). clap CLI: `serve` (default), `cache remove`, `cache clean` (stubs), `--config`/`SAILFISH_CONFIG`. axum router with `/healthz`, `/readyz` (always ok for now), `/v2/` → `{}`; served by an own `hyper-util` accept loop in `src/server.rs` (not `axum::serve`, so Task 10b can wrap the connection I/O; HTTP/1 `writev(true)`); listen `[::]:8080`; header read timeout; graceful shutdown ≤ 25 s. Link sqlx (sqlite) and reqwest now so Task 2 cross-builds them. `ci.yml` job `rust`: fmt, clippy, test; actions pinned by verified SHA.
   - Rules: R1, R4 (unauthenticated form), T1–T3
   - Acceptance: `curl localhost:8080/healthz` → `ok`; router tests pass.
-  - Files: `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `src/main.rs`, `src/lib.rs`, `tests/http.rs`, `.github/workflows/ci.yml`
+  - Files: `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `src/main.rs`, `src/server.rs`, `src/lib.rs`, `tests/http.rs`, `.github/workflows/ci.yml`
   - Size: M · Depends on: none
 
 - [ ] **Task 2: Multi-platform Dockerfile + smoke**
@@ -84,11 +84,18 @@ Locally: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && carg
   - Files: `src/cache/mod.rs`, `src/routes.rs`, `tests/cache.rs`
   - Size: L · Depends on: 7, 9
 
+- [ ] **Task 10b: Zero-copy hits**
+  - Description: Read ScalWS ADR-0027 and re-check hyper's HTTP/1 write strategy in the pinned version first. Per-connection region FIFO and placeholder `Bytes`; I/O wrapper (`writev` for buffers, non-blocking `rustix` `sendfile` for placeholders, tokio write readiness); zero-copy body for local hits ≥ 64 KiB incl. single ranges; `cache.zero_copy` switch; `send=` in the access log.
+  - Rules: Z1–Z5
+  - Acceptance: guard tests pass on macOS (bytes) and Linux CI (bytes + `send=sendfile`); a placeholder without a region closes the connection.
+  - Files: `src/server.rs`, `src/cache/zerocopy.rs`, `src/cache/mod.rs`, `src/accesslog.rs`, `tests/zerocopy.rs`
+  - Size: M · Depends on: 10
+
 - [ ] **Task 11: Automatic cleanup**
   - Description: LRU to 90 % after commit and hourly; `max_age`; orphans; in-flight skip; injectable clock. Sweep lock hook in `CacheDb` (no-op for SQLite).
   - Rules: E1–E6
   - Files: `src/cache/evict.rs`, `tests/evict.rs`
-  - Size: M · Depends on: 10
+  - Size: M · Depends on: 10b
 
 - [ ] **Task 12: Cache CLI + rule coverage script**
   - Description: Docker reference parsing, `remove` with shared/exclusive split and `--with-shared`, `clean`, prompt `[y/N]`, `-y`, `--dry-run`, non-terminal refusal, exit codes, output format. `scripts/rule-coverage.sh` lists spec rule IDs without a test.

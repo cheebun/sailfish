@@ -14,6 +14,7 @@ Rewrite the accelerator in Rust (axum + tokio + reqwest), add the blob cache (lo
 - **Rule IDs drive tests.** Each task lists the rule IDs it implements; its tests are named after them (`a5_…`). A task is done when every listed ID has a passing test. A script (Task 12) lists rule IDs without a test.
 - **One place for the credential boundary.** The upstream request builder (Task 4) is the only code that sets upstream headers; A9 is tested there and again end-to-end in Task 5.
 - **Backends behind traits, local first.** `BlobStore` and `CacheDb` are defined in Task 9 with local + SQLite; cache logic (Tasks 10–12) only sees the traits. S3 and PostgreSQL (Tasks 13–14) are added afterwards and must pass the same test suite, which runs once per available backend combination.
+- **Zero-copy hits through a placeholder protocol.** hyper cannot send a file descriptor, so local cache hits on Linux go out with `sendfile` via a per-connection I/O wrapper (SPEC Z, after ScalWS ADR-0027). The own `hyper-util` accept loop that makes this possible is built in Task 1, the zero-copy path in Task 10b.
 - **Real S3 and PostgreSQL only where available.** Locally the backend tests skip unless `SAILFISH_TEST_S3` / `SAILFISH_TEST_POSTGRES_URL` are set; CI provides both as service containers (Task 15).
 - **Image builds and kind run on GitHub Actions only.** Locally: `cargo fmt/clippy/test` and `helm lint/template` (no Docker, kind or kubectl on the owner's Mac).
 - **Commits:** Conventional Commits, one task per commit where possible (`feat:`, `test:`, `ci:`, `docs:`). Push, tag, visibility and repo-setting commands are shown to the owner before running.
@@ -25,7 +26,7 @@ Rewrite the accelerator in Rust (axum + tokio + reqwest), add the blob cache (lo
 1 ── 3 config ── 4 routing + proxy + harness ─┬─ 5 client auth ─┐                          │
                                               ├─ 6 upstream auth ├─ 8 access log           │
                                               └─ 7 redirects ────┘                         │
-     3 ── 9 store + db (local, sqlite) ── 10 cache serving ── 11 eviction ── 12 cache CLI  │
+     3 ── 9 store + db (local, sqlite) ── 10 cache serving ── 10b zero-copy ── 11 eviction ── 12 cache CLI  │
                                                      │                           │         │
                               13 S3 store ───────────┤                           │         │
                               14 PostgreSQL db ──────┴── 15 CI services ── 16 multi-replica│
@@ -44,6 +45,7 @@ Parallel-safe: 5 ∥ 6 ∥ 7 after Task 4; 9 ∥ 5–8; 13 ∥ 14 after Task 12.
 | GitHub Pages is not available for private repos on the free plan, so the HTTP chart repo cannot be published while private | High | Q2: go public before the first release (Task 21); the OCI chart works either way |
 | SQLite (C) or the TLS backend fails to cross-compile for riscv64 / s390x / ppc64le / arm | High | Task 2 builds the skeleton with sqlx-sqlite and reqwest already linked |
 | Streaming tee + single flight (C4, C6) is subtle: races between leader, followers, commit and eviction | High | Dedicated tests with an injectable slow upstream; eviction skips in-flight digests (E6) |
+| Z2 depends on hyper queuing body buffers unchanged (`writev(true)`); a hyper update could silently change it | High | Z5 guard tests compare bytes on every response shape and fail loudly; `cache.zero_copy: false` as a runtime off switch; hyper pinned in `Cargo.lock` |
 | S3 semantics differ from local files (no atomic rename, eventual listing, multipart limits) | Med | Commit = upload of the verified staging file; the metadata row is the source of truth; orphan sweep tolerates lag; tests run against a real S3-compatible server |
 | SQLite and PostgreSQL SQL drift apart | Med | Same logical schema, one trait, the full cache suite runs against both |
 | Two replicas evict concurrently and over-delete | Med | PostgreSQL advisory lock around each sweep (E3); multi-replica test |
