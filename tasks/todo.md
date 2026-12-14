@@ -151,7 +151,7 @@ Locally: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && carg
   - Files: `README.md`, `sailfish.example.yaml`
   - Size: M · Depends on: 17
 
-- [ ] **Task 19: Release workflow**
+- [x] **Task 19: Release workflow** *(done 2026-12-15, `2db57a5`; Actions may open PRs, `gh-pages` created with an empty index; Pages waits for the repo to go public (Task 21); release PR #1 for 0.1.0 stays open until Task 21)*
   - Description: release-please (`Cargo.toml`, `Cargo.lock`, `CHANGELOG.md`, `Chart.yaml` version/appVersion), test on the tag, images by digest + smoke, manifest list `:X.Y.Z` + `:sha-<short>`, chart with pinned digest to OCI and GitHub Release + `gh-pages` index. Repo settings (Actions may open PRs), `gh-pages` branch and Pages *(owner confirms each command)*.
   - Files: `.github/workflows/release.yml`, `release-please-config.json`, `.release-please-manifest.json`
   - Size: M · Depends on: 17
