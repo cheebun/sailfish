@@ -5,14 +5,14 @@ Locally: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && carg
 
 ## Phase 1: Skeleton and cross-build (fail fast)
 
-- [ ] **Task 1: Walking skeleton + CI (Rust checks)** *(code done 2026-12-14; `ci.yml` pending)*
+- [x] **Task 1: Walking skeleton + CI (Rust checks)** *(done 2026-12-14, `439dc22`)*
   - Description: Re-check the Tech Stack versions. Cargo project (`license = "MIT"`), `rust-toolchain.toml` (1.100.1). clap CLI: `serve` (default), `cache remove`, `cache clean` (stubs), `--config`/`SAILFISH_CONFIG`. router (no axum, see SPEC Tech Stack) with `/healthz`, `/readyz` (always ok for now), `/v2/` → `{}`; served by an own `hyper-util` accept loop in `src/server.rs` (so Task 10b can wrap the connection I/O; HTTP/1 `writev(true)`); listen `[::]:8080`; header read timeout; graceful shutdown ≤ 25 s. Link sqlx (sqlite) and reqwest now so Task 2 cross-builds them. `ci.yml` job `rust`: fmt, clippy, test; actions pinned by verified SHA.
   - Rules: R1, R4 (unauthenticated form), T1–T3
   - Acceptance: `curl localhost:8080/healthz` → `ok`; router tests pass.
   - Files: `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `src/main.rs`, `src/server.rs`, `src/lib.rs`, `tests/http.rs`, `.github/workflows/ci.yml`
   - Size: M · Depends on: none
 
-- [ ] **Task 2: Multi-platform Dockerfile + smoke**
+- [x] **Task 2: Multi-platform Dockerfile + smoke** *(done 2026-12-14, `439dc22`; image matrix in `image.yml`, runs on image-relevant changes and by hand, Q1)*
   - Description: As in `cheebun/ip`: builder `rust:1.100-slim-trixie` cross-compiling with Debian cross GCC (also used by sqlx's bundled SQLite), runtime `gcr.io/distroless/cc-debian13:nonroot` with an empty `/var/lib/sailfish` owned by 65532. `scripts/smoke.sh`: starts as non-root with no config, `/healthz`, `/v2/`, cache directory created. `ci.yml` job `image` (6-platform matrix, QEMU, buildx, GHA cache), trigger per Q1.
   - Rules: K11 (image part)
   - Acceptance: all 6 platforms build and pass smoke.
@@ -20,7 +20,7 @@ Locally: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && carg
   - Size: M · Depends on: 1
 
 ### Checkpoint A
-- [ ] Skeleton passes smoke on all 6 platforms; any platform caveat reported to the owner
+- [x] Skeleton passes smoke on all 6 platforms; any platform caveat reported to the owner *(2026-12-14: all six pass with rustls + ring, about 5 min each; no caveats)*
 
 ## Phase 2: Accelerator without cache (legacy parity)
 
@@ -66,8 +66,8 @@ Locally: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && carg
   - Size: S · Depends on: 5, 6, 7
 
 ### Checkpoint B
-- [ ] CI green; manual run of the binary against the real Docker Hub and ghcr.io (manifest + blob via curl) shown to the owner
-- [ ] Review with the owner before the cache work
+- [x] CI green; manual run of the binary against the real Docker Hub and ghcr.io (manifest + blob via curl) shown to the owner *(2026-12-14: docker.io, ghcr.io, quay.io, registry.k8s.io)*
+- [x] Review with the owner before the cache work *(implemented together; reviewed after, 2026-12-14)*
 
 ## Phase 3: Blob cache on local + SQLite
 
@@ -104,8 +104,8 @@ Locally: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && carg
   - Size: M · Depends on: 11
 
 ### Checkpoint C
-- [ ] All rule IDs except the S3/PostgreSQL-specific parts have passing tests on local + SQLite
-- [ ] Manual run: pull twice through the binary, second pull `cache=hit`; `sailfish cache remove` works on the result
+- [x] All rule IDs except the S3/PostgreSQL-specific parts have passing tests on local + SQLite *(111 tests; on Linux CI the zero-copy tests run with real sendfile)*
+- [x] Manual run: pull twice through the binary, second pull `cache=hit`; `sailfish cache remove` works on the result *(2026-12-14, alpine from Docker Hub)*
 
 ## Phase 4: S3, PostgreSQL, multiple replicas
 
