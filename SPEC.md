@@ -99,8 +99,8 @@ On by default (P15): when the `cache` section is absent, the defaults in K11 app
 - C4 — Miss with `GET` and no `Range`: the leader fetches from the upstream (U, D), streams the body to the client and, at the same time, to a staging file while computing SHA-256. The object is committed only if the upstream final status was `200`, the computed digest equals the requested one, and the byte count equals `Content-Length` when present. Commit order: object first (rename / upload), then the metadata row. A mismatch is logged at `warn` and discarded; the client has already received the bytes and verifies the digest itself.
 - C5 — Miss with `HEAD`, or with `Range`: proxied, nothing cached.
 - C6 — Single flight per replica: while a leader downloads a digest, further requests for it on the same replica follow the staging file as it grows instead of contacting the upstream (P12). If the leader fails, followers fail with the same error. The leader keeps downloading after its own client disconnects, so the object still gets cached. Across replicas there is no locking: two replicas may download the same blob; both commits store identical content and the metadata insert is idempotent.
-- C7 — Staging: for `local` storage under `<dir>/.partial/` (same filesystem, so commit is a rename); for `s3` under `staging_dir`. Everything under the staging location is deleted at startup.
-- C8 — Metadata (SQLite or PostgreSQL, same logical schema, migrations embedded and applied at startup):
+- C7 — Staging: for `local` storage under `<dir>/.partial/` (same filesystem, so commit is a rename); for `s3` under `<staging_dir>/.partial/` (default `staging_dir` `/var/lib/sailfish/staging`), verified there, then uploaded (one PUT up to 32 MiB, multipart above). Everything under the staging location is deleted at startup. The server checks at startup that the bucket can be listed, so a missing bucket or wrong credentials refuse to start (K2).
+- C8 — Metadata (SQLite or PostgreSQL, same logical schema; idempotent `CREATE … IF NOT EXISTS` statements embedded in the binary and applied at startup, on PostgreSQL under an advisory lock so replicas starting together do not race; the SQLite schema is mako's):
   - `blobs(digest PK, size, created_at, last_used_at, media_type)` — `media_type` is set for manifests (C10), null for layers and configs.
   - `stats(kind, outcome, requests, bytes, PK(kind, outcome))` — persisted request counters for `cache stats` (L6), flushed every minute.
   - `blob_refs(digest, registry, repository, last_used_at, PK(digest, registry, repository))` — `registry` is the canonical key (`docker.io`), `repository` the name after G4.
@@ -199,10 +199,11 @@ cache:                                 # absent ⇒ these defaults (K11); `cache
     #   region: us-east-1
     #   bucket: sailfish
     #   prefix: blobs/
-    #   force_path_style: true         # Garage, SeaweedFS and similar
+    #   force_path_style: true         # RustFS, Garage, SeaweedFS and similar
     #   access_key: …                  # or access_key_file
     #   secret_key: …                  # or secret_key_file
-    #   staging_dir: /var/cache/sailfish
+    #   staging_dir: /var/lib/sailfish/staging   # default; local disk for verifying downloads (C7)
+    #   (no access_key/secret_key ⇒ AWS_* environment variables or an instance role)
   database:                            # exactly one of:
     sqlite: { path: /var/lib/sailfish/cache.db }
     # postgres: { url: postgres://… }  # or url_file
@@ -317,7 +318,7 @@ Verified 2026-12-11 on crates.io and static.rust-lang.org; re-checked 2026-12-14
 | reqwest | 0.13.5 | upstream client (streaming, manual redirects); `rustls-no-provider` |
 | rustls | 0.23.49 | TLS for reqwest, `ring` crypto provider (see below) |
 | object_store | 0.14.3 | S3 storage (Task 13); local storage is plain `std::fs` (rename commit, C7) |
-| sqlx | 0.9.1 | SQLite and PostgreSQL, embedded migrations |
+| sqlx | 0.9.1 | SQLite and PostgreSQL (rustls + ring for PostgreSQL TLS); one set of queries with `$N` placeholders runs on both |
 | serde | 1.0.230 | |
 | serde-saphyr / serde_json | 3.1.0 / 1.0.157 | YAML (`serde_yaml` is deprecated) and JSON; config is validated from a `serde_json::Value` so every error names its key (K2) |
 | clap | 4.6.10 | CLI |
@@ -388,7 +389,7 @@ docs/intent/sailfish.md, tasks/plan.md, tasks/todo.md
 
 - Tests drive the real router against a fake upstream registry (hyper on loopback, reached through `registries.<key>.endpoint`, P7) that serves Bearer and Basic challenges, a token endpoint checking credentials, manifests, blobs (including a corrupt one), tag lists and redirects to a fake CDN. No test touches the internet.
 - Each rule ID has at least one test named after it. Highlights: A9 — the fake upstream records every request and the test asserts no client credential (Basic or sailfish token) ever arrives; C4 — a corrupt blob is streamed but never committed; C6 — concurrent requests cause one upstream fetch; E1/E2 — eviction order and the 90 % target with an injected clock; L — `remove`/`clean` against a pre-filled cache, including shared blobs, `--dry-run`, refusal without a terminal; K — every validation error names its key.
-- The cache tests run once per storage × database combination available: local + SQLite always; S3 and PostgreSQL when `SAILFISH_TEST_S3` / `SAILFISH_TEST_POSTGRES_URL` are set, otherwise they print how to start them and skip. CI provides both as service containers (the S3-compatible server is chosen and version-verified in the task that adds these tests).
+- The cache tests run once per storage × database combination available: local + SQLite always; S3 and PostgreSQL when `SAILFISH_TEST_S3` / `SAILFISH_TEST_POSTGRES_URL` are set, otherwise they print how to start them and skip. CI provides both as service containers (decided 2026-12-14 by the owner: RustFS `rustfs/rustfs:1.0.7` for S3 and `postgres:18.7`). Each test gets its own key prefix in the bucket and its own PostgreSQL schema (via `search_path`), so tests run in parallel on one server. CI runs the whole suite three more times — s3+sqlite, local+postgres, s3+postgres — and the zero-copy tests that need a local file skip themselves on S3.
 - Multi-replica: two app instances sharing `token_secret`, S3 and PostgreSQL; a token from one is accepted by the other; a blob cached by one is a hit on the other.
 - Chart: CI renders defaults and every toggle, asserts the H1 failures, and installs the chart in kind, then pulls a small public image's manifest and blob through it with curl.
 

@@ -49,7 +49,7 @@ Parallel-safe: 5 ∥ 6 ∥ 7 after Task 4; 9 ∥ 5–8; 13 ∥ 14 after Task 12.
 | S3 semantics differ from local files (no atomic rename, eventual listing, multipart limits) | Med | Commit = upload of the verified staging file; the metadata row is the source of truth; orphan sweep tolerates lag; tests run against a real S3-compatible server |
 | SQLite and PostgreSQL SQL drift apart | Med | Same logical schema, one trait, the full cache suite runs against both |
 | Two replicas evict concurrently and over-delete | Med | PostgreSQL advisory lock around each sweep (E3); multi-replica test |
-| No maintained S3 server image for CI (MinIO community archived) | Med | Task 15 picks and version-pins one (candidates: SeaweedFS, Garage) and records why |
+| No maintained S3 server image for CI (MinIO community archived) | Med | Resolved 2026-12-14: RustFS 1.0.7 (owner decision), pinned in `ci.yml` |
 | containerd behaviour differs from the fake registry (POST token form, header expectations) | Med | Task 20 tests with real k3s; the fake registry follows the legacy behaviour seen in curl tests |
 | Upstream token cache keyed wrongly leaks a credentialed token to an anonymous path | Med | Key includes credential identity (U4); test with two registries, one with `auth` |
 | Docker Hub rate limits in the CI kind test | Low | One small image; anonymous pull once per run |

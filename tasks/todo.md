@@ -71,7 +71,7 @@ Locally: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && carg
 
 ## Phase 3: Blob cache on local + SQLite
 
-- [x] **Task 9: Backend traits, local store, SQLite metadata** *(done 2026-12-14 without the traits: local store and SQLite are concrete types; the `BlobStore`/`CacheDb` traits come with the second backend in Tasks 13/14)*
+- [x] **Task 9: Backend traits, local store, SQLite metadata** *(done 2026-12-14; with the second backends (Tasks 13/14) the abstraction became two enums, `Store` (local | s3) and `Db` (sqlite | postgres), instead of traits)*
   - Description: `BlobStore` trait (stage, commit, open with range, delete, list for orphans) + local implementation (`.partial/` staging, atomic rename, startup cleanup); `CacheDb` trait + SQLite implementation with embedded migrations (`blobs`, `blob_refs`). `/readyz` checks the database. Shared backend test suite, parameterised by backend.
   - Rules: C7, C8, R2
   - Files: `src/cache/storage.rs`, `src/cache/db.rs`, `migrations/sqlite/**`, `tests/cache_store.rs`
@@ -109,34 +109,34 @@ Locally: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && carg
 
 ## Phase 4: S3, PostgreSQL, multiple replicas
 
-- [ ] **Task 13: S3 blob store**
+- [x] **Task 13: S3 blob store** *(done 2026-12-14, `d828f49`)*
   - Description: `BlobStore` on object_store (endpoint, region, bucket, prefix, path style, credentials incl. `*_file`); local `staging_dir`, upload after verification (multipart for large blobs), ranged reads, orphan listing under `prefix`.
   - Rules: C7 (s3 part), E5 (s3 part)
   - Acceptance: the shared backend suite and the cache suite pass with S3 when `SAILFISH_TEST_S3` is set.
   - Files: `src/cache/storage.rs` (or `src/cache/storage/s3.rs`), `tests/cache_store.rs`
   - Size: M · Depends on: 12
 
-- [ ] **Task 14: PostgreSQL metadata**
+- [x] **Task 14: PostgreSQL metadata** *(done 2026-12-14, `d828f49`; schema as idempotent statements under an advisory lock instead of sqlx migrations)*
   - Description: `CacheDb` on sqlx-postgres with its own migrations (applied under sqlx's migration lock), idempotent inserts, advisory lock around eviction sweeps, `/readyz` check.
   - Rules: C8 (postgres part), E3 (lock), R2
   - Acceptance: the cache and eviction suites pass with PostgreSQL when `SAILFISH_TEST_POSTGRES_URL` is set.
   - Files: `src/cache/db.rs` (or `src/cache/db/postgres.rs`), `migrations/postgres/**`, `tests/evict.rs`
   - Size: M · Depends on: 12
 
-- [ ] **Task 15: CI service containers**
+- [x] **Task 15: CI service containers** *(done 2026-12-14, `d828f49`: RustFS 1.0.7 (owner decision) + postgres 18.7, job `backends`)*
   - Description: Choose and version-pin an S3-compatible server image for CI (SeaweedFS or Garage; record the choice and why), plus PostgreSQL; `ci.yml` `rust` job runs the full suite against all four storage × database combinations.
   - Acceptance: CI shows each combination ran (not skipped).
   - Files: `.github/workflows/ci.yml`, `tests/support/**`
   - Size: S · Depends on: 13, 14
 
-- [ ] **Task 16: Multi-replica tests**
+- [x] **Task 16: Multi-replica tests** *(done 2026-12-14, `tests/replicas.rs`)*
   - Description: Two app instances in one test sharing `token_secret`, S3 and PostgreSQL: a token from one is accepted by the other; a blob cached by one is a hit on the other; concurrent misses on both store one object; concurrent sweeps evict once.
   - Rules: A7 (shared secret), C6 (cross-replica part), E3
   - Files: `tests/replicas.rs`
   - Size: S · Depends on: 15
 
 ### Checkpoint D
-- [ ] `scripts/rule-coverage.sh` reports no missing rule IDs; CI green with all backend combinations
+- [x] `scripts/rule-coverage.sh` reports no missing rule IDs; CI green with all backend combinations *(2026-12-14; H1–H4 follow with the chart; s3+postgres leg runs the replica tests)*
 
 ## Phase 5: Packaging and release
 
