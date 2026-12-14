@@ -91,7 +91,7 @@ Upstream blob (and occasionally manifest) responses are often `3xx` with a `Loca
 
 ## Blob Cache (C)
 
-On by default (P15): when the `cache` section is absent, the defaults in K11 apply; `cache: false` turns caching off. Only blobs are cached, never manifests or tag lists. Objects are content-addressed by digest, stored once, and shared by all registries and repositories (new).
+On by default (P15): when the `cache` section is absent, the defaults in K11 apply; `cache: false` turns caching off. Blobs are cached, and manifests requested by digest (C10); manifests requested by tag and tag lists never are. Objects are content-addressed by digest, stored once, and shared by all registries and repositories (new).
 
 - C1 — Eligibility: `GET`/`HEAD` on R6 with a `sha256` digest, cache configured, and `registries.<key>.cache` not `false`.
 - C2 — Hit (metadata row and object both exist): `200` with `Content-Type: application/octet-stream`, `Content-Length`, `Docker-Content-Digest`, `Accept-Ranges: bytes`, `ETag: "<digest>"`; `HEAD` without a body. A single `Range` (`bytes=a-b`, `a-`, `-n`) → `206` with `Content-Range`; unsatisfiable → `416`; several ranges → full `200`. Updates `last_used_at` (at most once per minute per blob) and records the (registry, name) reference.
@@ -101,9 +101,11 @@ On by default (P15): when the `cache` section is absent, the defaults in K11 app
 - C6 — Single flight per replica: while a leader downloads a digest, further requests for it on the same replica follow the staging file as it grows instead of contacting the upstream (P12). If the leader fails, followers fail with the same error. The leader keeps downloading after its own client disconnects, so the object still gets cached. Across replicas there is no locking: two replicas may download the same blob; both commits store identical content and the metadata insert is idempotent.
 - C7 — Staging: for `local` storage under `<dir>/.partial/` (same filesystem, so commit is a rename); for `s3` under `staging_dir`. Everything under the staging location is deleted at startup.
 - C8 — Metadata (SQLite or PostgreSQL, same logical schema, migrations embedded and applied at startup):
-  - `blobs(digest PK, size, created_at, last_used_at)`
+  - `blobs(digest PK, size, created_at, last_used_at, media_type)` — `media_type` is set for manifests (C10), null for layers and configs.
+  - `stats(kind, outcome, requests, bytes, PK(kind, outcome))` — persisted request counters for `cache stats` (L6), flushed every minute.
   - `blob_refs(digest, registry, repository, last_used_at, PK(digest, registry, repository))` — `registry` is the canonical key (`docker.io`), `repository` the name after G4.
 - C9 — The cache stores whatever an allowed client can pull: a blob fetched once with upstream credentials can be served to any client of any registry that asks for that digest. Acceptable because upstream credentials require client authorization (K6) and digests are not guessable (intent, accepted 2026-12-11).
+- C10 — Manifests by digest (owner decision 2026-12-14, implemented in mako first). A manifest `GET` by `sha256` digest is cached like a blob: verified against the digest, at most 4 MiB, stored in the same content-addressed store with its `Content-Type` as `media_type`; a hit answers with that type, `Content-Length` and `Docker-Content-Digest` without contacting the upstream, `HEAD` included. A manifest `GET` by tag always goes upstream (tags move) and is relayed unchanged, but its bytes are also stored under their own digest (unless the upstream announced a different `Docker-Content-Digest`), so the by-digest request containerd sends next is a hit. A cached object without `media_type` (a layer or config) is never served as a manifest. Saves upstream manifest requests, which Docker Hub counts against its pull limit.
 
 ### Zero-copy Hits (Z)
 
@@ -134,12 +136,17 @@ Modelled on apt. Both commands use the same configuration as the server (includi
 ```
 sailfish cache remove <image> [--with-shared] [-y|--yes] [--dry-run]   # like `apt remove`
 sailfish cache clean [-y|--yes] [--dry-run]                              # like `apt clean`
+sailfish cache list                                                       # like `apt list --installed`
+sailfish cache stats
+sailfish cache pull <image[:tag|@digest]> [--platform os/arch[,…]] [--all-platforms]
 ```
 
 - L1 — `<image>` follows Docker reference rules: the first component is a registry when it contains `.` or `:` or is `localhost`, else the registry is `docker.io`; on Docker Hub a single-component name gets `library/`; `docker.io`, `index.docker.io`, `registry-1.docker.io` are the same registry. `debian` = `docker.io/library/debian`; `ghcr.io/linuxserver/nginx` is that repository on ghcr.io. A tag or digest (`debian:12`, `…@sha256:…`) is rejected: references are tracked per repository, not per tag.
 - L2 — `remove` deletes the blobs referenced only by that repository. Blobs also referenced by other repositories (of any registry) are kept and listed with their other users; `--with-shared` deletes them too. Deleting a shared blob breaks nothing: the next pull of another image fetches it again.
 - L3 — `clean` deletes every blob.
 - L4 — Both print what will be deleted (digest, size, repositories) and the total, then ask `Continue? [y/N]`; only `y`/`yes` proceeds. `-y` skips the question. `--dry-run` prints and exits 0. Without a terminal on stdin and without `-y` → error, exit 1. Abort → `Aborted.`, exit 1. Nothing to delete → `Nothing to remove.`, exit 0.
+- L6 — `list` prints one line per repository (`IMAGE`, `OBJECTS`, `MANIFESTS`, `SIZE`, `LAST USED`), largest first; objects shared by several repositories count for each. `stats` prints object and manifest counts, size against `max_size`, `max_age`, oldest/newest use, and per kind (`blob`, `manifest`) hits, misses, bypasses, hit ratio and bytes served from the cache, from the `stats` table (C8). Empty cache → `The cache is empty.` (new, 2026-12-14).
+- L7 — `pull` fills the cache ahead of time the way containerd pulls: the tag (default `latest`) or digest, then for an index the manifests of the selected platforms (default: `linux/<arch of the host>`; attestation entries skipped), then each manifest's config and layers, three blobs at a time, all through the server's cache code (C4, C10). Prints one line per object (`downloaded` / `already cached`) and a total. Unknown platform → error listing the available ones, exit 1; registry not allowed or `cache: false` → exit 1. Safe while the server runs (new, 2026-12-14).
 - L5 — Deletion follows E4. Running while the server runs is safe; a blob whose download is still in progress is not yet in the metadata and is not affected.
 
 Example:
@@ -166,6 +173,7 @@ trusted_proxies: ["127.0.0.1/32", "::1/128"]  # whose X-Forwarded-For is believe
 log_level: info                        # error | warn | info | debug | trace (P9)
 token_secret: "…"                      # ≥ 32 chars; or token_secret_file
 token_ttl: 15m                         # client token lifetime, 1m..24h (A4)
+metrics: { enabled: false, allow: ["127.0.0.1/32", "::1/128"] }   # /metrics (M); `metrics: true` = enabled
 
 users:                                 # non-empty ⇒ client authorization enforced
   - username: node-1
@@ -213,6 +221,7 @@ cache:                                 # absent ⇒ these defaults (K11); `cache
 - K8 — `cache`: at most one storage and one database (each defaults per K11); `max_size` is an integer with unit `B`, `KB`, `MB`, `GB`, `TB` (powers of 1000) or `KiB`, `MiB`, `GiB`, `TiB` (powers of 1024); `max_age` is `0` or an integer with `m`, `h` or `d`.
 - K9 — `listen` is `host:port` (IPv6 in brackets); `trusted_proxies` entries are IPs or CIDRs.
 - K11 — Cache defaults, used for whatever the `cache` section leaves out (owner decision 2026-12-11): storage `local` with `dir: /var/lib/sailfish/blobs`, database `sqlite` with `path: /var/lib/sailfish/cache.db`, `max_size: 10GiB`, `max_age: 7d`, `zero_copy: true`. `cache: false` disables caching; `cache: true` or `cache: {}` means all defaults. If the default directory cannot be created or written (e.g. the bare binary run by a normal user), startup fails with a message naming `cache.storage.local.dir` and `cache: false`. The image ships `/var/lib/sailfish` owned by 65532.
+- K13 — Reload (new, 2026-12-14): `SIGHUP` re-reads the same configuration files. An invalid configuration is rejected as a whole, logged at `error`, and the running one stays. A valid one applies to users, `token_ttl`, registries, `trusted_proxies`, `public_origin`, `log_level`, `metrics` and the cache limits immediately; `listen` and the cache location/backends need a restart and the reload line says so. Without `token_secret` the process keeps its random secret across reloads, so clients stay logged in. The reload confirmation is printed regardless of `log_level`.
 - K10 — Removed legacy inputs: `AUTH_MODE`, `AUTH_CREDENTIALS_FILE`, `AUTH_SECRET_FILE`, `PUBLIC_ORIGIN`, `CONFIG_FILE`, `HOST`, `PORT` are not read (drop).
 
 ## Observability (O)
@@ -222,6 +231,7 @@ cache:                                 # absent ⇒ these defaults (K11); `cache
 - O3 — Logged fields have control characters removed and are capped: method 16, path 256, ns 64, user-agent 96 characters (keep).
 - O4 — Never logged: `Authorization` headers, tokens (client or upstream), passwords, query strings, presigned URL parameters (keep).
 - O5 — Startup line: version, listen address, number of users, allowed registries (with `auth`/`direct`/`cache` flags), cache storage and database kinds. No secrets (keep, extended).
+- O7 — Metrics (M1–M4, new 2026-12-14). M1: `GET`/`HEAD /metrics`, off by default (`404`). M2: when enabled, Prometheus text format 0.0.4 with `sailfish_`-prefixed counters `http_requests_total{cat,code}` (status class), `cache_requests_total{kind,outcome}`, `cache_response_bytes_total{kind,outcome}`, `cache_evictions_total{reason}`, `upstream_errors_total{registry}`, `auth_token_requests_total{result}` and gauges `cache_objects{kind}`, `cache_size_bytes`, `cache_max_size_bytes`, `cache_downloads_in_progress`. M3: only clients (after O2) in `metrics.allow` may scrape, others get `403`; never authenticated with `users`. M4: no repository names or other unbounded label values.
 - O6 — Authentication events at `info` without secrets: token issued (`sub`, ip), token request rejected (ip). Not `warn`: a rejected first request is the normal opening of the protocol (keep).
 
 ## Runtime (T)
@@ -421,7 +431,7 @@ Recorded so they are not reintroduced; none is carried over.
 
 ## Out of Scope
 
-Caching manifests or serving pulls while the upstream is down; `autoclean`; an admin API; cross-replica download locking; push (decided 2026-12-11: clients push to registries directly; supporting it would need path-based registry routing, because push does not use mirrors or send `ns`, plus per-user push permissions, because only the owner's upstream account could be used and A9 forbids forwarding client credentials); `/v2/_catalog` (would list every repository the owner's upstream account can see); bundling an object store or database in the chart; chart signing, Artifact Hub, HPA, ServiceMonitor, NetworkPolicy; changing the legacy service or its systemd + caddy deployment.
+Caching manifests by tag or serving pulls while the upstream is down; `autoclean`; an admin API; cross-replica download locking; push (decided 2026-12-11: clients push to registries directly; supporting it would need path-based registry routing, because push does not use mirrors or send `ns`, plus per-user push permissions, because only the owner's upstream account could be used and A9 forbids forwarding client credentials); `/v2/_catalog` (would list every repository the owner's upstream account can see); bundling an object store or database in the chart; chart signing, Artifact Hub, HPA, ServiceMonitor, NetworkPolicy; changing the legacy service or its systemd + caddy deployment.
 
 ## Appendix A: Default Registries
 

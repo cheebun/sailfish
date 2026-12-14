@@ -26,7 +26,7 @@ Locally: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && carg
 
 - [ ] **Task 3: Configuration**
   - Description: Schema with unknown-key rejection, file merge by top-level key, `*_file`, every validation rule (all storage and database kinds parsed and validated), cache defaults, `cache: false`, Appendix A in `src/defaults.rs`. Startup line.
-  - Rules: K1–K11, G2 (list part), O5
+  - Rules: K1–K11, K13, G2 (list part), O5
   - Acceptance: every validation error names its key; no-config run uses defaults.
   - Files: `src/config.rs`, `src/defaults.rs`, `src/main.rs`, `tests/config.rs`
   - Size: M · Depends on: 1
@@ -60,7 +60,7 @@ Locally: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && carg
 
 - [ ] **Task 8: Access log**
   - Description: One line per request, client address with `trusted_proxies`, sanitising, `log_level`, nothing secret logged.
-  - Rules: O1–O4
+  - Rules: O1–O4, O7
   - Acceptance: log capture tests, including a token request whose query string and Authorization never appear.
   - Files: `src/accesslog.rs`, `src/main.rs`, `tests/accesslog.rs`
   - Size: S · Depends on: 5, 6, 7
@@ -79,7 +79,7 @@ Locally: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && carg
 
 - [ ] **Task 10: Cache serving**
   - Description: Eligibility, hits with Range/HEAD, missing-object recovery, streaming tee with digest and length verification, commit order, single flight with followers on the staging file, leader continues after client disconnect, bypass for `cache: false` registries.
-  - Rules: C1–C6, C9, D4
+  - Rules: C1–C6, C9, C10, D4
   - Acceptance: corrupt blob never committed; N concurrent requests → one upstream fetch; hit served with the upstream unreachable.
   - Files: `src/cache/mod.rs`, `src/routes.rs`, `tests/cache.rs`
   - Size: L · Depends on: 7, 9
@@ -99,7 +99,7 @@ Locally: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && carg
 
 - [ ] **Task 12: Cache CLI + rule coverage script**
   - Description: Docker reference parsing, `remove` with shared/exclusive split and `--with-shared`, `clean`, prompt `[y/N]`, `-y`, `--dry-run`, non-terminal refusal, exit codes, output format. `scripts/rule-coverage.sh` lists spec rule IDs without a test.
-  - Rules: L1–L5
+  - Rules: L1–L7
   - Files: `src/cache/cli.rs`, `src/reference.rs`, `src/main.rs`, `tests/cli.rs`, `scripts/rule-coverage.sh`
   - Size: M · Depends on: 11
 
