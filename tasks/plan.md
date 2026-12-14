@@ -5,7 +5,7 @@ Tasks: [tasks/todo.md](todo.md). Legacy reference: `../mako` (`github.com/cheebu
 
 ## Overview
 
-Rewrite the accelerator in Rust (axum + tokio + reqwest), add the blob cache (local or S3 storage, SQLite or PostgreSQL metadata, single or multiple replicas) and the apt-style cache CLI, and ship it like `cheebun/ip`: 6-platform distroless image, Helm chart (OCI + HTTP), release-please. The whole spec ships as the first release, `v0.1.0`.
+Rewrite the accelerator in Rust (hyper + tokio + reqwest; no axum, see SPEC Tech Stack), add the blob cache (local or S3 storage, SQLite or PostgreSQL metadata, single or multiple replicas) and the apt-style cache CLI, and ship it like `cheebun/ip`: 6-platform distroless image, Helm chart (OCI + HTTP), release-please. The whole spec ships as the first release, `v0.1.0`.
 
 ## Architecture Decisions
 

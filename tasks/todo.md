@@ -5,8 +5,8 @@ Locally: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && carg
 
 ## Phase 1: Skeleton and cross-build (fail fast)
 
-- [ ] **Task 1: Walking skeleton + CI (Rust checks)**
-  - Description: Re-check the Tech Stack versions. Cargo project (`license = "MIT"`), `rust-toolchain.toml` (1.100.1). clap CLI: `serve` (default), `cache remove`, `cache clean` (stubs), `--config`/`SAILFISH_CONFIG`. axum router with `/healthz`, `/readyz` (always ok for now), `/v2/` → `{}`; served by an own `hyper-util` accept loop in `src/server.rs` (not `axum::serve`, so Task 10b can wrap the connection I/O; HTTP/1 `writev(true)`); listen `[::]:8080`; header read timeout; graceful shutdown ≤ 25 s. Link sqlx (sqlite) and reqwest now so Task 2 cross-builds them. `ci.yml` job `rust`: fmt, clippy, test; actions pinned by verified SHA.
+- [ ] **Task 1: Walking skeleton + CI (Rust checks)** *(code done 2026-12-14; `ci.yml` pending)*
+  - Description: Re-check the Tech Stack versions. Cargo project (`license = "MIT"`), `rust-toolchain.toml` (1.100.1). clap CLI: `serve` (default), `cache remove`, `cache clean` (stubs), `--config`/`SAILFISH_CONFIG`. router (no axum, see SPEC Tech Stack) with `/healthz`, `/readyz` (always ok for now), `/v2/` → `{}`; served by an own `hyper-util` accept loop in `src/server.rs` (so Task 10b can wrap the connection I/O; HTTP/1 `writev(true)`); listen `[::]:8080`; header read timeout; graceful shutdown ≤ 25 s. Link sqlx (sqlite) and reqwest now so Task 2 cross-builds them. `ci.yml` job `rust`: fmt, clippy, test; actions pinned by verified SHA.
   - Rules: R1, R4 (unauthenticated form), T1–T3
   - Acceptance: `curl localhost:8080/healthz` → `ok`; router tests pass.
   - Files: `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `src/main.rs`, `src/server.rs`, `src/lib.rs`, `tests/http.rs`, `.github/workflows/ci.yml`
@@ -24,41 +24,41 @@ Locally: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && carg
 
 ## Phase 2: Accelerator without cache (legacy parity)
 
-- [ ] **Task 3: Configuration**
+- [x] **Task 3: Configuration** *(done 2026-12-14, `cd0bcd2`)*
   - Description: Schema with unknown-key rejection, file merge by top-level key, `*_file`, every validation rule (all storage and database kinds parsed and validated), cache defaults, `cache: false`, Appendix A in `src/defaults.rs`. Startup line.
   - Rules: K1–K11, K13, G2 (list part), O5
   - Acceptance: every validation error names its key; no-config run uses defaults.
   - Files: `src/config.rs`, `src/defaults.rs`, `src/main.rs`, `tests/config.rs`
   - Size: M · Depends on: 1
 
-- [ ] **Task 4: Routing, names, plain proxying + test harness**
+- [x] **Task 4: Routing, names, plain proxying + test harness** *(done 2026-12-14, `cd0bcd2`)*
   - Description: `tests/support/`: fake upstream registry and fake CDN on loopback with request recording. Routes and their order, error bodies, `?ns=` selection and aliases, name grammar, `library/` prefix, upstream request builder (only place setting upstream headers), response pass-through, 502 handling, timeouts.
   - Rules: R3 (405 part), R4–R13, G1–G5, U1, U2, U6, U7
   - Acceptance: manifests, blobs and tag lists proxied from the fake registry; a non-allowed registry gets `403 DENIED`.
   - Files: `src/routes.rs`, `src/reference.rs`, `src/upstream/mod.rs`, `tests/support/**`, `tests/routes.rs`, `tests/upstream.rs`
   - Size: L · Depends on: 3
 
-- [ ] **Task 5: Client authorization**
+- [x] **Task 5: Client authorization** *(done 2026-12-14, `cd0bcd2`)*
   - Description: Token format, Basic and POST form, constant-time checks with decoy, gate with challenge, public origin, random or configured secret, auth log events.
   - Rules: R3, A1–A9, O6
   - Acceptance: full containerd-style dance against the router; A9 end-to-end: the fake upstream never sees a client credential in any request.
   - Files: `src/auth.rs`, `src/routes.rs`, `tests/auth.rs`
   - Size: M · Depends on: 4
 
-- [ ] **Task 6: Upstream authorization**
+- [x] **Task 6: Upstream authorization** *(done 2026-12-14, `cd0bcd2`)*
   - Description: Reactive Bearer/Basic challenge flow, credentials only to https realms (or an http `endpoint`), token cache keyed by credential identity, failure handling.
   - Rules: U3, U4, U5
   - Acceptance: one token request per repository per token lifetime; wrong credentials surface as upstream 401.
   - Files: `src/upstream/mod.rs`, `src/upstream/token.rs`, `tests/upstream_auth.rs`
   - Size: M · Depends on: 4
 
-- [ ] **Task 7: Redirects**
+- [x] **Task 7: Redirects** *(done 2026-12-14, `cd0bcd2`)*
   - Description: `direct` pattern matching, redirect pass-through, following (relative Location, 5 hops, Authorization dropped across hosts).
   - Rules: D1–D3
   - Files: `src/upstream/redirect.rs`, `tests/redirect.rs`
   - Size: S · Depends on: 4
 
-- [ ] **Task 8: Access log**
+- [x] **Task 8: Access log** *(done 2026-12-14, `cd0bcd2`)*
   - Description: One line per request, client address with `trusted_proxies`, sanitising, `log_level`, nothing secret logged.
   - Rules: O1–O4, O7
   - Acceptance: log capture tests, including a token request whose query string and Authorization never appear.
@@ -71,33 +71,33 @@ Locally: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && carg
 
 ## Phase 3: Blob cache on local + SQLite
 
-- [ ] **Task 9: Backend traits, local store, SQLite metadata**
+- [x] **Task 9: Backend traits, local store, SQLite metadata** *(done 2026-12-14 without the traits: local store and SQLite are concrete types; the `BlobStore`/`CacheDb` traits come with the second backend in Tasks 13/14)*
   - Description: `BlobStore` trait (stage, commit, open with range, delete, list for orphans) + local implementation (`.partial/` staging, atomic rename, startup cleanup); `CacheDb` trait + SQLite implementation with embedded migrations (`blobs`, `blob_refs`). `/readyz` checks the database. Shared backend test suite, parameterised by backend.
   - Rules: C7, C8, R2
   - Files: `src/cache/storage.rs`, `src/cache/db.rs`, `migrations/sqlite/**`, `tests/cache_store.rs`
   - Size: M · Depends on: 3
 
-- [ ] **Task 10: Cache serving**
+- [x] **Task 10: Cache serving** *(done 2026-12-14, `cd0bcd2`)*
   - Description: Eligibility, hits with Range/HEAD, missing-object recovery, streaming tee with digest and length verification, commit order, single flight with followers on the staging file, leader continues after client disconnect, bypass for `cache: false` registries.
   - Rules: C1–C6, C9, C10, D4
   - Acceptance: corrupt blob never committed; N concurrent requests → one upstream fetch; hit served with the upstream unreachable.
   - Files: `src/cache/mod.rs`, `src/routes.rs`, `tests/cache.rs`
   - Size: L · Depends on: 7, 9
 
-- [ ] **Task 10b: Zero-copy hits**
+- [x] **Task 10b: Zero-copy hits** *(done 2026-12-14, `cd0bcd2`)*
   - Description: Read ScalWS ADR-0027 and re-check hyper's HTTP/1 write strategy in the pinned version first. Per-connection region FIFO and placeholder `Bytes`; I/O wrapper (`writev` for buffers, non-blocking `rustix` `sendfile` for placeholders, tokio write readiness); zero-copy body for local hits ≥ 64 KiB incl. single ranges; `cache.zero_copy` switch; `send=` in the access log.
   - Rules: Z1–Z5
   - Acceptance: guard tests pass on macOS (bytes) and Linux CI (bytes + `send=sendfile`); a placeholder without a region closes the connection.
   - Files: `src/server.rs`, `src/cache/zerocopy.rs`, `src/cache/mod.rs`, `src/accesslog.rs`, `tests/zerocopy.rs`
   - Size: M · Depends on: 10
 
-- [ ] **Task 11: Automatic cleanup**
+- [x] **Task 11: Automatic cleanup** *(done 2026-12-14, `cd0bcd2`)*
   - Description: LRU to 90 % after commit and hourly; `max_age`; orphans; in-flight skip; injectable clock. Sweep lock hook in `CacheDb` (no-op for SQLite).
   - Rules: E1–E6
   - Files: `src/cache/evict.rs`, `tests/evict.rs`
   - Size: M · Depends on: 10b
 
-- [ ] **Task 12: Cache CLI + rule coverage script**
+- [x] **Task 12: Cache CLI + rule coverage script** *(done 2026-12-14, `cd0bcd2`)*
   - Description: Docker reference parsing, `remove` with shared/exclusive split and `--with-shared`, `clean`, prompt `[y/N]`, `-y`, `--dry-run`, non-terminal refusal, exit codes, output format. `scripts/rule-coverage.sh` lists spec rule IDs without a test.
   - Rules: L1–L7
   - Files: `src/cache/cli.rs`, `src/reference.rs`, `src/main.rs`, `tests/cli.rs`, `scripts/rule-coverage.sh`

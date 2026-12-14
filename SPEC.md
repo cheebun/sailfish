@@ -112,8 +112,8 @@ On by default (P15): when the `cache` section is absent, the defaults in K11 app
 Owner requirement 2026-12-11: cache hits are sent with `sendfile(2)`, so blob bytes go from the page cache to the socket without passing through user space.
 
 - Z1 — Scope: on Linux, a cache hit (C2) from `local` storage over a plain HTTP/1.x connection, whose body (whole blob or single range) is at least 64 KiB, is sent with `sendfile`. Everything else uses the copy path: other operating systems (macOS development), `s3` storage (no file descriptor), h2c, bodies under 64 KiB, `HEAD`, cache misses (the body must be hashed, C4) and followers of an in-progress download (C6). TLS never applies: sailfish serves plain HTTP only (T1).
-- Z2 — Mechanism. hyper accepts body data only as buffers (hyperium/hyper#3026, open) and axum does not expose the socket (tokio-rs/axum#2063), so sailfish uses a placeholder protocol between the body and the connection I/O, as described in ScalWS ADR-0027 (scalws.com/docs/adr/0027-sendfile, accepted 2026-10-06):
-  - sailfish runs its own accept loop with `hyper-util` instead of `axum::serve` (graceful shutdown T3 included) and wraps each plain TCP connection in an I/O type that owns a per-connection FIFO of file regions; HTTP/1 is built with `writev(true)` so hyper queues body buffers and hands them to `poll_write_vectored` unchanged.
+- Z2 — Mechanism. hyper accepts body data only as buffers (hyperium/hyper#3026, open) and frameworks such as axum do not expose the socket (tokio-rs/axum#2063), so sailfish uses a placeholder protocol between the body and the connection I/O, as described in ScalWS ADR-0027 (scalws.com/docs/adr/0027-sendfile, accepted 2026-10-06):
+  - sailfish runs its own accept loop with `hyper` + `hyper-util` (graceful shutdown T3 included) and wraps each plain TCP connection in an I/O type that owns a per-connection FIFO of file regions; HTTP/1 is built with `writev(true)` so hyper queues body buffers and hands them to `poll_write_vectored` unchanged.
   - A zero-copy body registers `(file, offset, length)` in that FIFO on first poll, then yields placeholder `Bytes` of exactly `length` bytes: slices of one static all-zero array, recognised by address.
   - The I/O wrapper writes ordinary buffers with `writev` and replaces placeholder bytes, in order, by non-blocking `sendfile` from the front region, driven by tokio write readiness. Byte counts and order are what hyper expects, so `Content-Length`, keep-alive, pipelining and timeouts keep working.
 - Z3 — Invariant: placeholder bytes never reach the socket. A placeholder without a matching region, or `sendfile` returning 0 before the region ends (truncated file), fails the write and closes the connection. The object is opened before the response head is produced, so eviction (E4) or `sailfish cache remove` deleting it mid-send is harmless: the open descriptor keeps the data.
@@ -308,27 +308,36 @@ cache:
 
 ## Tech Stack
 
-Verified 2026-12-11 on crates.io and static.rust-lang.org; re-check when implementation starts.
+Verified 2026-12-11 on crates.io and static.rust-lang.org; re-checked 2026-12-14 when the implementation started (versions below are the ones in `Cargo.lock`).
 
 | Item | Version | Use |
 |---|---|---|
 | Rust stable | 1.100.1 (2026-11-27) | pinned in `rust-toolchain.toml` |
-| axum | 0.8.9 | HTTP server |
-| tokio | 1.54.1 | runtime |
-| reqwest | 0.13.5 | upstream client (streaming, manual redirects) |
-| object_store | 0.14.2 | local and S3 storage behind one interface |
+| tokio | 1.54.2 | runtime |
+| reqwest | 0.13.5 | upstream client (streaming, manual redirects); `rustls-no-provider` |
+| rustls | 0.23.49 | TLS for reqwest, `ring` crypto provider (see below) |
+| object_store | 0.14.3 | S3 storage (Task 13); local storage is plain `std::fs` (rename commit, C7) |
 | sqlx | 0.9.1 | SQLite and PostgreSQL, embedded migrations |
 | serde | 1.0.230 | |
-| serde-saphyr | 3.0.0 | YAML (`serde_yaml` is deprecated) |
+| serde-saphyr / serde_json | 3.1.0 / 1.0.157 | YAML (`serde_yaml` is deprecated) and JSON; config is validated from a `serde_json::Value` so every error names its key (K2) |
 | clap | 4.6.10 | CLI |
 | hmac / sha2 | 0.13.0 / 0.11.3 | tokens, digests |
 | subtle | 2.6.1 | constant-time comparison |
-| rand | 0.10.5 | token secret |
-| tracing / tracing-subscriber | 0.1.44 / 0.3.23 | logs |
-| hyper / hyper-util | 1.13.1 / 0.1.22 | own accept loop and HTTP/1 `writev(true)` (Z2) |
+| rand | 0.10.5 | token secret, staging names |
+| base64 | 0.23.1 | Basic credentials, token encoding |
+| hyper / hyper-util | 1.13.1 / 0.1.22 | HTTP server: own accept loop and HTTP/1 `writev(true)` (Z2) |
+| http / http-body / http-body-util / bytes / futures | 1.6.0 / 1.1.0 / 0.1.5 / 1.12.2 / 0.3.34 | request, response and streaming body types (transitive dependencies of hyper and reqwest, used directly) |
+| tokio-util | 0.7.20 | `TaskTracker` for downloads that outlive their client (C6, T3) |
 | rustix | 1.1.6 | safe `sendfile` on Linux (Z2) |
+| tempfile | 3.27.0 | tests only |
 
-Builder `rust:1.100-slim-trixie`, runtime `gcr.io/distroless/cc-debian13:nonroot`, as in `cheebun/ip`. The TLS backend for reqwest and object_store is chosen when the Dockerfile is written; it must cross-build for all six platforms (SQLite is compiled from source by sqlx, so the Debian cross GCC from `ip` is needed anyway). GitHub Actions are pinned by commit SHA.
+Not used, decided by the owner on 2026-12-14:
+
+- **axum.** Repository names contain slashes, and axum's router (matchit) only allows a wildcard as the last segment, so `/v2/{*name}/manifests/{ref}` cannot be expressed; every `/v2` request would go to one fallback handler that parses the path itself, and the check order of R13 is written by hand anyway. `src/routes.rs` parses the path and dispatches; hyper serves it directly.
+- **tracing.** Tests run several instances in parallel and assert on what each one logged (O4: no secrets); a small `Logger` per instance (`src/log.rs`) does that directly, and the log format is fixed text lines (O1), not structured events. Switching later only touches `Logger`.
+- **aws-lc-rs** (rustls' default crypto). It needs cmake and per-target assembly to cross-compile for riscv64, s390x, ppc64le and arm/v7; `ring` builds everywhere. ring's provider has no post-quantum key exchange, which registries do not need. Revisit if Task 2 shows aws-lc-rs cross-builds cleanly.
+
+Builder `rust:1.100-slim-trixie`, runtime `gcr.io/distroless/cc-debian13:nonroot`, as in `cheebun/ip`. The TLS backend (rustls with ring, above) must cross-build for all six platforms (SQLite is compiled from source by sqlx, so the Debian cross GCC from `ip` is needed anyway). GitHub Actions are pinned by commit SHA.
 
 ## Build and Platforms
 
@@ -347,23 +356,28 @@ helm lint --strict charts/sailfish
 ## Project Structure
 
 ```
-src/main.rs              → CLI (serve, cache remove, cache clean), startup line
-src/server.rs            → accept loop, connection I/O wrapper, placeholder FIFO, sendfile, shutdown (Z, T3)
-src/lib.rs               → app(state) -> Router; re-exports for tests
+src/main.rs              → CLI (serve, cache …), signals, SIGHUP reload (K13)
+src/lib.rs               → modules; re-exports for tests
+src/app.rs               → App: live config + secret, upstream client, cache; per-request access line (O1)
+src/server.rs            → accept loop, dual-stack bind, graceful shutdown (T1–T3)
+src/startup.rs           → startup line and reload summary (O5)
+src/log.rs               → leveled logger, one per instance (P9)
+src/metrics.rs           → Prometheus counters and gauges (O7)
+src/util.rs              → bodies, distribution errors (R11), CIDRs, form/query coding
 src/config.rs            → schema, file merge, *_file, validation (K)
 src/defaults.rs          → Appendix A
 src/reference.rs         → repository names (R12, G4) and image references (L1)
 src/routes.rs            → routing, /v2 handlers, error bodies (R, G)
 src/auth.rs              → tokens, Basic/POST, gate, public origin (A)
-src/upstream/mod.rs      → client, header policy, challenge flow, token cache (U)
-src/upstream/redirect.rs → direct matching, following (D)
-src/cache/mod.rs         → lookup, single flight, tee, commit (C)
-src/cache/storage.rs     → local / s3
-src/cache/db.rs          → sqlite / postgres metadata
-src/cache/evict.rs       → LRU, max_age, orphans (E)
-src/cache/cli.rs         → remove, clean (L)
-src/accesslog.rs         → O
-migrations/{sqlite,postgres}/
+src/upstream/mod.rs      → client, header policy, challenge flow, token cache, redirects (U, D)
+src/cache/mod.rs         → lookup, single flight, tee, commit, manifests by digest, eviction (C, E)
+src/cache/zerocopy.rs    → zero-copy body, placeholder FIFO, connection I/O wrapper, sendfile (Z)
+src/cache/store.rs       → local storage (s3 added in Task 13)
+src/cache/db.rs          → sqlite metadata, schema applied at startup (postgres added in Task 14)
+src/cache/cli.rs         → remove, clean, list, stats (L1–L6)
+src/cache/pull.rs        → cache pull (L7)
+src/accesslog.rs         → O1–O3
+scripts/rule-coverage.sh → rule IDs without a test
 tests/support/           → fake upstream registry, fake CDN, helpers
 tests/*.rs               → one file per rule group
 charts/sailfish/, scripts/smoke.sh, Dockerfile, .github/workflows/{ci,release}.yml
@@ -372,7 +386,7 @@ docs/intent/sailfish.md, tasks/plan.md, tasks/todo.md
 
 ## Testing Strategy
 
-- Tests drive the real router against a fake upstream registry (axum on loopback, reached through `registries.<key>.endpoint`, P7) that serves Bearer and Basic challenges, a token endpoint checking credentials, manifests, blobs (including a corrupt one), tag lists and redirects to a fake CDN. No test touches the internet.
+- Tests drive the real router against a fake upstream registry (hyper on loopback, reached through `registries.<key>.endpoint`, P7) that serves Bearer and Basic challenges, a token endpoint checking credentials, manifests, blobs (including a corrupt one), tag lists and redirects to a fake CDN. No test touches the internet.
 - Each rule ID has at least one test named after it. Highlights: A9 — the fake upstream records every request and the test asserts no client credential (Basic or sailfish token) ever arrives; C4 — a corrupt blob is streamed but never committed; C6 — concurrent requests cause one upstream fetch; E1/E2 — eviction order and the 90 % target with an injected clock; L — `remove`/`clean` against a pre-filled cache, including shared blobs, `--dry-run`, refusal without a terminal; K — every validation error names its key.
 - The cache tests run once per storage × database combination available: local + SQLite always; S3 and PostgreSQL when `SAILFISH_TEST_S3` / `SAILFISH_TEST_POSTGRES_URL` are set, otherwise they print how to start them and skip. CI provides both as service containers (the S3-compatible server is chosen and version-verified in the task that adds these tests).
 - Multi-replica: two app instances sharing `token_secret`, S3 and PostgreSQL; a token from one is accepted by the other; a blob cached by one is a hit on the other.
@@ -418,7 +432,7 @@ Taken while writing this spec, not covered by the interview; all accepted by the
 16. **Chart uses a Deployment (`Recreate` with PVCs) rather than a StatefulSet.**
 17. **`/auth/token` accepts GET and POST only.**
 
-18. **Zero-copy cache hits** (owner requirement, added after review): Z1–Z5; adds `hyper`/`hyper-util`/`rustix` as direct dependencies and replaces `axum::serve` with an own accept loop.
+18. **Zero-copy cache hits** (owner requirement, added after review): Z1–Z5; adds `hyper`/`hyper-util`/`rustix` as direct dependencies and an own accept loop (axum was later dropped altogether, see Tech Stack).
 
 ## Known Legacy Issues
 
