@@ -140,13 +140,13 @@ Locally: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && carg
 
 ## Phase 5: Packaging and release
 
-- [ ] **Task 17: Helm chart + CI chart job**
+- [x] **Task 17: Helm chart + CI chart job** *(done 2026-12-14, `987a317`; H1–H4 as `tests/chart.rs` (helm template), kind install in `ci.yml` job `chart` pulls busybox twice: miss, then hit with sendfile)*
   - Description: `charts/sailfish/` per spec H: Deployment (`Recreate` with PVCs), Service, Ingress, HTTPRoute, PDB when `replicaCount > 1`, config Secret, chart ConfigMap, token Secret via `lookup`, PVCs for local and sqlite, s3/postgres via existing Secrets mounted as files, staging emptyDir, NOTES with the k3s `registries.yaml` snippet and cache command. CI: lint, template per toggle with asserts, every H1 failure, kind install (local + sqlite) + pull a small image's manifest and blob through it.
   - Rules: H1–H4
   - Files: `charts/sailfish/**`, `.github/workflows/ci.yml`
   - Size: L · Depends on: 2, 16
 
-- [ ] **Task 18: README**
+- [x] **Task 18: README** *(done 2026-12-14)*
   - Description: What sailfish is, quick start (`docker run`, binary), full config reference, k3s `registries.yaml` and containerd `hosts.toml` examples, caddy/ingress notes (TLS, body size, timeouts, buffering), cache and CLI usage, single vs. multi-replica setups, CloudNativePG / Garage notes (MinIO archived, Bitnami images gone), Helm install (both sources), migrating from the legacy service.
   - Files: `README.md`, `sailfish.example.yaml`
   - Size: M · Depends on: 17

@@ -1,0 +1,75 @@
+# sailfish configuration example. Every key is optional; omitted keys use the
+# defaults shown or described here. The full rules are in SPEC.md (section K).
+#
+#   sailfish --config ./sailfish.yaml           (or SAILFISH_CONFIG=./sailfish.yaml)
+#   sailfish cache remove|clean|list|stats|pull …
+#
+# Several --config files merge by top-level key, later files winning; .json
+# works too. SIGHUP re-reads the files (listen and the cache backends need a
+# restart). Any error refuses to start, naming the key.
+#
+# This file holds passwords: chmod 600 and keep it out of git. Every secret
+# key X also accepts X_file (read at startup, one trailing newline removed).
+
+listen: "[::]:8080"
+# Only when the proxy in front rewrites Host (nginx does by default). Without
+# it the origin comes from X-Forwarded-Proto / X-Forwarded-Host / Host.
+# public_origin: https://hub.example.com
+trusted_proxies: ["127.0.0.1/32", "::1/128"]   # whose X-Forwarded-For is believed
+log_level: info                                # error | warn | info | debug | trace
+
+# Signs client tokens; at least 32 characters. Absent: random per process (a
+# restart logs clients out, they log in again by themselves). Required for
+# more than one replica. Generate with: openssl rand -hex 32
+# token_secret_file: /etc/sailfish/token-secret
+# token_ttl: 15m                               # 1m .. 24h
+
+# Prometheus /metrics, off by default; only clients in `allow`.
+# metrics: {enabled: true, allow: ["127.0.0.1/32", "10.0.0.0/8"]}
+
+# ── Clients ──────────────────────────────────────────────────────────────
+# With users, every pull needs a login; without, anyone may pull.
+users:
+  - username: node-1
+    password: "change-me-8-chars-min"          # at least 8 characters, random
+  - username: node-2
+    password: "change-me-too"
+    # password_file: /etc/sailfish/node-2.pass  # instead of password
+
+# ── Upstream registries (the allow-list) ─────────────────────────────────
+# Absent: the 25 built-in registries (docker.io, ghcr.io, quay.io,
+# registry.k8s.io, gcr.io, mcr.microsoft.com, public.ecr.aws, …).
+registries:
+  docker.io:                                   # also index.docker.io, registry-1.docker.io
+    auth:                                      # sailfish's own upstream account (needs users)
+      username: your-dockerhub-user
+      password: dckr_pat_xxxxxxxx              # an access token; or password_file
+    direct:                                    # CDN hosts the client downloads from itself
+      - production.cloudflare.docker.com
+  ghcr.io: {}
+  quay.io: {}
+  registry.k8s.io: {}
+  # harbor.example.com:
+  #   endpoint: http://10.0.0.5:5000           # another upstream URL
+  #   cache: false                             # never cache this registry
+
+# ── Cache ────────────────────────────────────────────────────────────────
+# On by default with these values; `cache: false` turns it off.
+cache:
+  storage:
+    local: {dir: /var/lib/sailfish/blobs}
+    # s3:                                      # instead of local
+    #   endpoint: https://s3.example.com       # absent: AWS
+    #   region: us-east-1
+    #   bucket: sailfish
+    #   prefix: blobs/
+    #   force_path_style: true                 # RustFS, Garage, SeaweedFS …
+    #   access_key_file: /etc/sailfish/s3-access-key
+    #   secret_key_file: /etc/sailfish/s3-secret-key
+    #   staging_dir: /var/lib/sailfish/staging # local disk to verify downloads
+  database:
+    sqlite: {path: /var/lib/sailfish/cache.db}
+    # postgres: {url_file: /etc/sailfish/postgres-url}   # postgres://user:pass@host/db
+  max_size: 10GiB
+  max_age: 7d                                  # 0: never expire by age
+  zero_copy: true                              # sendfile for hits (Linux, local storage)

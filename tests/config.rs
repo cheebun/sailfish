@@ -392,3 +392,11 @@ fn k8_s3_and_postgres_settings() {
     );
     assert!(err(json!({"cache": {"database": {"postgres": {}}}})).contains("is required"));
 }
+
+#[test]
+fn k1_the_example_file_is_valid() {
+    let p = concat!(env!("CARGO_MANIFEST_DIR"), "/sailfish.example.yaml");
+    let c = load(&[p.to_string()]).unwrap();
+    assert_eq!(c.users.len(), 2);
+    assert!(c.registry("docker.io").unwrap().auth.is_some());
+}
