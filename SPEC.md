@@ -177,7 +177,7 @@ metrics: { enabled: false, allow: ["127.0.0.1/32", "::1/128"] }   # /metrics (M)
 
 users:                                 # non-empty ⇒ client authorization enforced
   - username: node-1
-    password: "…"                      # ≥ 16 chars; or password_file
+    password: "…"                      # ≥ 8 chars; or password_file
 
 registries:                            # the allow-list; absent ⇒ Appendix A
   docker.io:
@@ -214,7 +214,7 @@ cache:                                 # absent ⇒ these defaults (K11); `cache
 - K1 — Location: `--config <path>` (repeatable) or `SAILFISH_CONFIG` (`:`-separated list). Several files are merged by top-level key, later files replacing earlier ones (P10; the chart uses this to add its own settings to the user's file). No file given → built-in defaults: no users (anyone may pull), Appendix A registries, cache on with the K11 defaults (P15). A given file that does not exist → refuse to start.
 - K2 — Any configuration error refuses to start with a message naming the key (keep: fail closed). Unknown keys are errors, so a leftover legacy `auth.mode` is rejected rather than ignored (keep).
 - K3 — Every secret-valued key `X` (`password`, `token_secret`, `access_key`, `secret_key`, `url`) has an alternative `X_file`: the file is read at startup and one trailing newline removed. Setting both is an error (P10).
-- K4 — `users`: unique non-empty usernames without `:`; passwords ≥ 16 characters (keep).
+- K4 — `users`: unique non-empty usernames without `:`; passwords ≥ 8 characters (change: lowered from the legacy 16 by owner decision 2026-12-14, mako 1.0.1).
 - K5 — `token_secret` ≥ 32 characters (keep). `token_ttl` is an integer with `m`, `h` or `d`, between 1 minute and 24 hours (new).
 - K6 — `registries.<key>.auth` requires non-empty `users`; otherwise anyone could pull with the owner's account (keep).
 - K7 — Registry keys are lower-case `host[:port]`; two Docker Hub aliases in one file are an error; `endpoint` is an absolute `http(s)` URL without path; `direct` entries follow D3.
