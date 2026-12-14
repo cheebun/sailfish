@@ -1,0 +1,26 @@
+name: ci
+
+# master only, like mako; images are built by image.yml.
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # rustup on the runner installs the toolchain pinned in rust-toolchain.toml
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      # On Linux the zero-copy tests also assert send=sendfile (Z5).
+      - run: cargo test --locked
+      # H1-H4 get their tests with the chart (Task 17).
+      - run: scripts/rule-coverage.sh --except 'H1 H2 H3 H4'
