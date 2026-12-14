@@ -2,8 +2,8 @@ apiVersion: v2
 name: sailfish
 description: Pull-through accelerator for container registries (Docker Hub, GHCR, Quay, registry.k8s.io, ...) with a blob cache on local disk or S3.
 type: application
-version: 0.0.0 # x-release-please-version
-appVersion: "0.0.0" # x-release-please-version
+version: 0.1.0 # x-release-please-version
+appVersion: "0.1.0" # x-release-please-version
 home: https://github.com/cheebun/sailfish
 sources:
   - https://github.com/cheebun/sailfish
