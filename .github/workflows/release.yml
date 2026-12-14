@@ -1,0 +1,305 @@
+name: release
+
+# Merging the release PR is the only release gate: release-please creates the
+# tag vX.Y.Z and the GitHub Release only for a merged release PR, never for an
+# ordinary push. Everything after that runs on the tagged commit:
+#
+#   test  -> image (6 platforms cross-built, pushed by digest, smoke-tested
+#                   under QEMU; the binary of each is attached to the release)
+#         -> publish (ghcr.io/cheebun/sailfish:X.Y.Z + :sha-<short>, never latest)
+#         -> chart (image digest pinned; OCI ghcr.io/cheebun/charts/sailfish and
+#                   the classic repo: release asset + index.yaml on gh-pages)
+#
+# The release PR is opened with GITHUB_TOKEN, so ci.yml does not run on it.
+# Accepted: the `test` job re-runs the checks on the tagged commit first.
+
+on:
+  push:
+    branches: [master]
+
+permissions: {}
+
+env:
+  IMAGE: ghcr.io/cheebun/sailfish
+
+jobs:
+  release-please:
+    if: github.repository == 'cheebun/sailfish'
+    runs-on: ubuntu-latest
+    # No concurrency group: a pending run cancelled by a newer push would skip
+    # the release of a merged release PR.
+    permissions:
+      contents: write # tag, GitHub Release, release branch
+      issues: write # labels on the release PR
+      pull-requests: write # open/update the release PR
+    outputs:
+      released: ${{ steps.release-please.outputs.release_created == 'true' }}
+      version: ${{ steps.release-please.outputs.version }}
+      tag: ${{ steps.release-please.outputs.tag_name }}
+    steps:
+      - id: release-please
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+      # The version becomes an image and chart tag; accept only one plain X.Y.Z release.
+      - if: steps.release-please.outputs.release_created == 'true'
+        env:
+          VERSION: ${{ steps.release-please.outputs.version }}
+          TAG: ${{ steps.release-please.outputs.tag_name }}
+        run: |
+          [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $TAG == "v$VERSION" ]] || {
+            echo "unexpected release: version=$VERSION tag=$TAG" >&2
+            exit 1
+          }
+
+  test:
+    needs: release-please
+    if: needs.release-please.outputs.released == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      revision: ${{ steps.rev.outputs.revision }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-please.outputs.tag }}
+          persist-credentials: false
+      - id: rev
+        run: echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.3.2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - run: scripts/rule-coverage.sh
+      # The version release-please wrote must be the one the binary reports.
+      - env:
+          VERSION: ${{ needs.release-please.outputs.version }}
+        run: |
+          got=$(cargo run -q --locked -- --version)
+          [[ $got == "sailfish $VERSION" ]] || { echo "binary says '$got', want 'sailfish $VERSION'" >&2; exit 1; }
+
+  image:
+    needs: [release-please, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # binary release assets
+      packages: write # push by digest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {platform: linux/amd64, arch: amd64}
+          - {platform: linux/arm64, arch: arm64}
+          - {platform: linux/arm/v7, arch: armv7}
+          - {platform: linux/riscv64, arch: riscv64}
+          - {platform: linux/ppc64le, arch: ppc64le}
+          - {platform: linux/s390x, arch: s390x}
+    env:
+      VERSION: ${{ needs.release-please.outputs.version }}
+      TAG: ${{ needs.release-please.outputs.tag }}
+      PLATFORM: ${{ matrix.platform }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-please.outputs.tag }}
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: scope
+        run: echo "scope=${PLATFORM//\//-}" >> "$GITHUB_OUTPUT"
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          # A plain image manifest (no attestation index) so smoke.sh inspects this platform.
+          provenance: false
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          labels: |
+            org.opencontainers.image.source=https://github.com/cheebun/sailfish
+            org.opencontainers.image.licenses=MIT
+            org.opencontainers.image.version=${{ needs.release-please.outputs.version }}
+            org.opencontainers.image.revision=${{ needs.test.outputs.revision }}
+          # Shared with image.yml, which builds the same Dockerfile.
+          cache-from: type=gha,scope=${{ steps.scope.outputs.scope }}
+      - run: docker pull --platform "$PLATFORM" "$IMAGE@$DIGEST" && scripts/smoke.sh "$IMAGE@$DIGEST" "$PLATFORM"
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+      # The binary that just passed smoke.sh, for running without a container
+      # (glibc, built against Debian 13).
+      - name: Attach the binary to the release
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cid=$(docker create --platform "$PLATFORM" "$IMAGE@$DIGEST")
+          mkdir -p out && docker cp "$cid:/usr/local/bin/sailfish" out/sailfish && docker rm "$cid" >/dev/null
+          cp LICENSE README.md sailfish.example.yaml out/
+          name="sailfish-$VERSION-linux-$ARCH.tar.gz"
+          tar -C out -czf "$name" sailfish LICENSE README.md sailfish.example.yaml
+          sha256sum "$name" > "$name.sha256"
+          gh release upload "$TAG" "$name" "$name.sha256" --repo "$GITHUB_REPOSITORY" --clobber
+      - run: mkdir -p "$RUNNER_TEMP/digests" && touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digests-${{ steps.scope.outputs.scope }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [release-please, test, image]
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write # tagged manifest list
+    outputs:
+      digest: ${{ steps.manifest.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # Tags exist only after every platform passed smoke.sh. Never `latest`.
+      - id: manifest
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          VERSION: ${{ needs.release-please.outputs.version }}
+          REVISION: ${{ needs.test.outputs.revision }}
+        run: |
+          set -euo pipefail
+          digests=(*)
+          [[ ${#digests[@]} -eq 6 ]] || { echo "want 6 digests, got ${#digests[@]}" >&2; exit 1; }
+          docker buildx imagetools create \
+            -t "$IMAGE:$VERSION" -t "$IMAGE:sha-${REVISION::7}" \
+            --annotation "index:org.opencontainers.image.source=https://github.com/cheebun/sailfish" \
+            --annotation "index:org.opencontainers.image.licenses=MIT" \
+            --annotation "index:org.opencontainers.image.version=$VERSION" \
+            --annotation "index:org.opencontainers.image.revision=$REVISION" \
+            "${digests[@]/#/$IMAGE@sha256:}"
+          digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "bad manifest list digest: $digest" >&2; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          {
+            echo "### $IMAGE $VERSION"
+            echo
+            echo "- tags: \`$VERSION\`, \`sha-${REVISION::7}\`"
+            echo "- manifest list: \`$IMAGE@$digest\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Every step is safe to re-run: helm push overwrites the tag, upload uses
+  # --clobber, and the index merge keeps the newly generated entry.
+  chart:
+    needs: [release-please, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # release asset, gh-pages push
+      packages: write # chart to ghcr
+    env:
+      VERSION: ${{ needs.release-please.outputs.version }}
+      TAG: ${{ needs.release-please.outputs.tag }}
+      DIGEST: ${{ needs.publish.outputs.digest }}
+      PKG: dist/sailfish-chart-${{ needs.release-please.outputs.version }}.tgz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-please.outputs.tag }}
+          persist-credentials: false
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.3.2
+      # Pin the chart to the manifest list that just passed smoke.sh on every platform.
+      - name: Pin image digest
+        run: |
+          set -euo pipefail
+          [[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "bad image digest: $DIGEST" >&2; exit 1; }
+          n=$(grep -c '^  digest: ""$' charts/sailfish/values.yaml || true)
+          [[ $n -eq 1 ]] || { echo "want 1 empty image.digest line, got $n" >&2; exit 1; }
+          sed -i "s/^  digest: \"\"\$/  digest: \"$DIGEST\"/" charts/sailfish/values.yaml
+          n=$(grep -cx "  digest: \"$DIGEST\"" charts/sailfish/values.yaml || true)
+          [[ $n -eq 1 ]] || { echo "digest not written" >&2; exit 1; }
+      - name: Lint and package
+        run: |
+          set -euo pipefail
+          helm lint charts/sailfish
+          chart=$(helm show chart charts/sailfish)
+          if ! { grep -Fqx "version: $VERSION" <<<"$chart" &&
+            grep -Fqx -e "appVersion: $VERSION" -e "appVersion: \"$VERSION\"" <<<"$chart"; }; then
+            printf 'Chart.yaml does not match release %s:\n%s\n' "$VERSION" "$chart" >&2
+            exit 1
+          fi
+          helm package charts/sailfish -d dist
+          # Renamed so it cannot be confused with the binary release assets.
+          mv "dist/sailfish-$VERSION.tgz" "$PKG"
+      - id: oci
+        name: Push to ghcr
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          echo "$GITHUB_TOKEN" | helm registry login ghcr.io -u "$ACTOR" --password-stdin
+          cp "$PKG" "dist/sailfish-$VERSION.tgz"
+          out=$(helm push "dist/sailfish-$VERSION.tgz" oci://ghcr.io/cheebun/charts 2>&1)
+          echo "$out"
+          digest=$(sed -n 's/^Digest: *//p' <<<"$out")
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "no chart digest in helm push output" >&2; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Upload to the GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$TAG" "$PKG" --repo "$GITHUB_REPOSITORY" --clobber
+      # The only checkout that keeps credentials: it pushes index.yaml.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: gh-pages
+          path: gh-pages
+      - name: Update the Helm repo index
+        run: |
+          set -euo pipefail
+          git -C gh-pages config user.name 'github-actions[bot]'
+          git -C gh-pages config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          mkdir -p idx && cp "$PKG" idx/
+          # Another release may push gh-pages first; regenerate from its tip and retry.
+          for attempt in 1 2 3; do
+            if [[ $attempt -gt 1 ]]; then
+              git -C gh-pages fetch origin gh-pages
+              git -C gh-pages reset --hard FETCH_HEAD
+            fi
+            rm -f idx/index.yaml
+            helm repo index idx --url "https://github.com/cheebun/sailfish/releases/download/$TAG" --merge gh-pages/index.yaml
+            cp idx/index.yaml gh-pages/index.yaml
+            git -C gh-pages add index.yaml
+            git -C gh-pages commit -q -m "chore: index sailfish $VERSION"
+            if git -C gh-pages push origin HEAD:gh-pages; then exit 0; fi
+          done
+          echo "gh-pages push failed 3 times" >&2
+          exit 1
+      - name: Summary
+        env:
+          CHART_DIGEST: ${{ steps.oci.outputs.digest }}
+        run: |
+          {
+            echo "### Helm chart sailfish $VERSION"
+            echo
+            echo "- OCI: \`helm install sailfish oci://ghcr.io/cheebun/charts/sailfish --version $VERSION\`"
+            echo "- chart digest: \`$CHART_DIGEST\`"
+            echo "- repo: \`helm repo add sailfish https://cheebun.github.io/sailfish\`"
+            echo "- image: \`$IMAGE@$DIGEST\`"
+          } >> "$GITHUB_STEP_SUMMARY"
