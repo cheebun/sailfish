@@ -71,16 +71,112 @@ impl Registry {
     }
 }
 
+/// Where cached objects live (C7).
+#[derive(Clone, PartialEq, Eq)]
+pub enum StorageSettings {
+    Local { dir: PathBuf },
+    S3(S3Settings),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct S3Settings {
+    /// None = AWS, from the region.
+    pub endpoint: Option<String>,
+    pub region: String,
+    pub bucket: String,
+    /// Key prefix without leading or trailing `/` (may be empty).
+    pub prefix: String,
+    pub force_path_style: bool,
+    /// None = credentials from the environment (AWS_* variables, instance roles).
+    pub credentials: Option<(String, String)>,
+    pub staging_dir: PathBuf,
+}
+
+/// Where the metadata lives (C8).
+#[derive(Clone, PartialEq, Eq)]
+pub enum DatabaseSettings {
+    Sqlite { path: PathBuf },
+    Postgres { url: String },
+}
+
+impl StorageSettings {
+    /// For the startup line and `cache stats`: no secrets.
+    pub fn describe(&self) -> String {
+        match self {
+            StorageSettings::Local { dir } => format!("local {}", dir.display()),
+            StorageSettings::S3(s) => {
+                let at = s.endpoint.as_deref().unwrap_or("aws");
+                let prefix = if s.prefix.is_empty() {
+                    String::new()
+                } else {
+                    format!("/{}", s.prefix)
+                };
+                format!(
+                    "s3 {at} {}{prefix} (staging {})",
+                    s.bucket,
+                    s.staging_dir.display()
+                )
+            }
+        }
+    }
+}
+
+impl DatabaseSettings {
+    /// For the startup line and `cache stats`: never the password (O5).
+    pub fn describe(&self) -> String {
+        match self {
+            DatabaseSettings::Sqlite { path } => format!("sqlite {}", path.display()),
+            DatabaseSettings::Postgres { url } => match reqwest::Url::parse(url) {
+                Ok(u) => format!(
+                    "postgres {}{}{}",
+                    u.host_str().unwrap_or("?"),
+                    u.port().map(|p| format!(":{p}")).unwrap_or_default(),
+                    u.path()
+                ),
+                Err(_) => "postgres".into(),
+            },
+        }
+    }
+}
+
+// Hand-written so credentials never end up in a Debug print.
+impl fmt::Debug for StorageSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.describe())
+    }
+}
+
+impl fmt::Debug for DatabaseSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.describe())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CacheSettings {
-    pub dir: PathBuf,
-    pub sqlite_path: PathBuf,
+    pub storage: StorageSettings,
+    pub database: DatabaseSettings,
     pub max_size: u64,
     /// 0 = no age-based expiry.
     pub max_age_ms: i64,
     pub max_size_text: String,
     pub max_age_text: String,
     pub zero_copy: bool,
+}
+
+impl CacheSettings {
+    /// `local <dir> (sqlite <path>)`, or the S3/PostgreSQL equivalent.
+    pub fn describe(&self) -> String {
+        format!("{} ({})", self.storage.describe(), self.database.describe())
+    }
+
+    /// The local directory, when storage is local (zero-copy, tests).
+    pub fn local_dir(&self) -> Option<&Path> {
+        match &self.storage {
+            StorageSettings::Local { dir } => Some(dir),
+            StorageSettings::S3(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -534,44 +630,121 @@ fn build_registries(v: Option<&Value>) -> R<(Vec<Arc<Registry>>, bool)> {
     Ok((out, false))
 }
 
-fn build_storage(v: Option<&Value>) -> R<PathBuf> {
+fn opt_string(o: &Obj, key: &str, path: &str) -> R<Option<String>> {
+    o.get(key).map(|v| string(v, &join(path, key))).transpose()
+}
+
+fn build_s3(v: &Value) -> R<S3Settings> {
+    let p = "cache.storage.s3";
+    let s = obj(Some(v), p)?;
+    only_keys(
+        s,
+        &[
+            "endpoint",
+            "region",
+            "bucket",
+            "prefix",
+            "force_path_style",
+            "access_key",
+            "access_key_file",
+            "secret_key",
+            "secret_key_file",
+            "staging_dir",
+        ],
+        p,
+    )?;
+    let endpoint = match s.get("endpoint") {
+        Some(e) => Some(build_endpoint(e, &format!("{p}.endpoint"))?),
+        None => None,
+    };
+    let region = match opt_string(s, "region", p)? {
+        Some(r) if !r.is_empty() => r,
+        _ => return fail(&format!("{p}.region"), "is required"),
+    };
+    let bucket = match opt_string(s, "bucket", p)? {
+        Some(b) if !b.is_empty() && !b.contains('/') => b,
+        _ => {
+            return fail(
+                &format!("{p}.bucket"),
+                "is required (a bucket name without '/')",
+            );
+        }
+    };
+    let prefix = opt_string(s, "prefix", p)?
+        .unwrap_or_default()
+        .trim_matches('/')
+        .to_string();
+    let credentials = match (secret(s, "access_key", p)?, secret(s, "secret_key", p)?) {
+        (Some(a), Some(k)) if !a.is_empty() && !k.is_empty() => Some((a, k)),
+        (None, None) => None,
+        _ => {
+            return fail(
+                p,
+                "set both access_key and secret_key (or neither, for credentials from the environment)",
+            );
+        }
+    };
+    Ok(S3Settings {
+        endpoint,
+        region,
+        bucket,
+        prefix,
+        force_path_style: boolean(s.get("force_path_style"), &format!("{p}.force_path_style"))?
+            .unwrap_or(false),
+        credentials,
+        staging_dir: PathBuf::from(
+            opt_string(s, "staging_dir", p)?.unwrap_or_else(|| DEFAULT_STAGING_DIR.into()),
+        ),
+    })
+}
+
+fn build_storage(v: Option<&Value>) -> R<StorageSettings> {
     let s = obj(v, "cache.storage")?;
     only_keys(s, &["local", "s3"], "cache.storage")?;
     if s.contains_key("local") && s.contains_key("s3") {
         return fail("cache.storage", "set exactly one of local or s3");
     }
-    if s.contains_key("s3") {
-        return fail(
-            "cache.storage.s3",
-            "not supported yet by this version (local storage only)",
-        );
+    if let Some(v) = s.get("s3") {
+        return Ok(StorageSettings::S3(build_s3(v)?));
     }
     let l = obj(s.get("local"), "cache.storage.local")?;
     only_keys(l, &["dir"], "cache.storage.local")?;
-    match l.get("dir") {
-        Some(d) => Ok(PathBuf::from(string(d, "cache.storage.local.dir")?)),
-        None => Ok(PathBuf::from(DEFAULT_CACHE_DIR)),
-    }
+    let dir = match l.get("dir") {
+        Some(d) => PathBuf::from(string(d, "cache.storage.local.dir")?),
+        None => PathBuf::from(DEFAULT_CACHE_DIR),
+    };
+    Ok(StorageSettings::Local { dir })
 }
 
-fn build_database(v: Option<&Value>) -> R<PathBuf> {
+fn build_database(v: Option<&Value>) -> R<DatabaseSettings> {
     let d = obj(v, "cache.database")?;
     only_keys(d, &["sqlite", "postgres"], "cache.database")?;
     if d.contains_key("sqlite") && d.contains_key("postgres") {
         return fail("cache.database", "set exactly one of sqlite or postgres");
     }
-    if d.contains_key("postgres") {
-        return fail(
-            "cache.database.postgres",
-            "not supported yet by this version (sqlite only)",
-        );
+    if let Some(v) = d.get("postgres") {
+        let p = "cache.database.postgres";
+        let pg = obj(Some(v), p)?;
+        only_keys(pg, &["url", "url_file"], p)?;
+        let url = match secret(pg, "url", p)? {
+            Some(u) if u.starts_with("postgres://") || u.starts_with("postgresql://") => u,
+            Some(_) => {
+                return fail(
+                    &format!("{p}.url"),
+                    "must start with postgres:// or postgresql://",
+                );
+            }
+            None => return fail(&format!("{p}.url"), "is required (or url_file)"),
+        };
+        return Ok(DatabaseSettings::Postgres { url });
     }
     let q = obj(d.get("sqlite"), "cache.database.sqlite")?;
     only_keys(q, &["path"], "cache.database.sqlite")?;
-    match q.get("path") {
-        Some(p) => Ok(PathBuf::from(string(p, "cache.database.sqlite.path")?)),
-        None => Ok(PathBuf::from(DEFAULT_SQLITE_PATH)),
-    }
+    let path = match q.get("path") {
+        Some(p) => PathBuf::from(string(p, "cache.database.sqlite.path")?),
+        None => PathBuf::from(DEFAULT_SQLITE_PATH),
+    };
+    Ok(DatabaseSettings::Sqlite { path })
 }
 
 fn build_cache(v: Option<&Value>) -> R<Option<CacheSettings>> {
@@ -598,8 +771,8 @@ fn build_cache(v: Option<&Value>) -> R<Option<CacheSettings>> {
         other => other.to_string(),
     };
     Ok(Some(CacheSettings {
-        dir: build_storage(c.get("storage"))?,
-        sqlite_path: build_database(c.get("database"))?,
+        storage: build_storage(c.get("storage"))?,
+        database: build_database(c.get("database"))?,
         max_size: parse_size(&size_v, "cache.max_size")?,
         max_age_ms: parse_age(&age_v, "cache.max_age")?,
         max_size_text: text(&size_v),

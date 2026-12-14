@@ -242,11 +242,11 @@ fn k10_legacy_environment_is_refused() {
 #[test]
 fn k11_cache_defaults_and_off() {
     let c = from_value(&json!({}), vec![]).unwrap().cache.unwrap();
-    assert_eq!(c.dir.display().to_string(), "/var/lib/sailfish/blobs");
     assert_eq!(
-        c.sqlite_path.display().to_string(),
-        "/var/lib/sailfish/cache.db"
+        c.local_dir().unwrap().display().to_string(),
+        "/var/lib/sailfish/blobs"
     );
+    assert_eq!(c.database.describe(), "sqlite /var/lib/sailfish/cache.db");
     assert_eq!(
         (
             c.max_size_text.as_str(),
@@ -276,7 +276,7 @@ async fn k11_unwritable_cache_dir_names_the_keys() {
     std::fs::write(&file, "x").unwrap();
     let cfg = config_in(
         &format!(
-            "cache: {{storage: {{local: {{dir: \"{}/sub\"}}}}}}\n",
+            "cache: {{storage: {{local: {{dir: \"{}/sub\"}}}}, database: {{sqlite: {{path: \"{{dir}}/c.db\"}}}}}}\n",
             file.display()
         ),
         dir.path(),
@@ -329,4 +329,66 @@ async fn k13_reload_applies_or_rejects_as_a_whole() {
         .await
         .unwrap();
     assert_eq!(json(&r.bytes().await.unwrap())["expires_in"], 3600);
+}
+
+#[test]
+fn k8_s3_and_postgres_settings() {
+    use sailfish::config::{DatabaseSettings, StorageSettings};
+    let mut key = tempfile::NamedTempFile::new().unwrap();
+    writeln!(key, "secret-from-file").unwrap();
+    let v = json!({"cache": {
+        "storage": {"s3": {"endpoint": "http://127.0.0.1:9000", "region": "us-east-1", "bucket": "b",
+                           "prefix": "/blobs/", "force_path_style": true, "access_key": "ak",
+                           "secret_key_file": key.path().display().to_string()}},
+        "database": {"postgres": {"url": "postgres://u:pw-secret@db:5432/sailfish"}}}});
+    let c = from_value(&v, vec![]).unwrap().cache.unwrap();
+    let StorageSettings::S3(s3) = &c.storage else {
+        panic!("s3")
+    };
+    assert_eq!((s3.prefix.as_str(), s3.force_path_style), ("blobs", true));
+    assert_eq!(s3.credentials.as_ref().unwrap().1, "secret-from-file");
+    assert_eq!(
+        s3.staging_dir.display().to_string(),
+        "/var/lib/sailfish/staging"
+    );
+    assert!(matches!(c.database, DatabaseSettings::Postgres { .. }));
+    let shown = format!("{} {:?}", c.describe(), c);
+    assert!(
+        shown.contains("s3 http://127.0.0.1:9000 b/blobs")
+            && shown.contains("postgres db:5432/sailfish"),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains("pw-secret") && !shown.contains("secret-from-file"),
+        "{shown}"
+    );
+
+    let s3 = |extra: Value| {
+        let mut base = json!({"region": "r", "bucket": "b"});
+        base.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        json!({"cache": {"storage": {"s3": base}}})
+    };
+    assert!(
+        err(json!({"cache": {"storage": {"s3": {"bucket": "b"}}}}))
+            .contains("cache.storage.s3.region: is required")
+    );
+    assert!(
+        err(json!({"cache": {"storage": {"s3": {"region": "r"}}}}))
+            .contains("cache.storage.s3.bucket")
+    );
+    assert!(err(s3(json!({"access_key": "a"}))).contains("set both access_key and secret_key"));
+    assert!(err(s3(json!({"endpoint": "s3.example.com"}))).contains("cache.storage.s3.endpoint"));
+    assert!(
+        err(s3(
+            json!({"secret_key": "x", "secret_key_file": "/x", "access_key": "a"})
+        ))
+        .contains("not both")
+    );
+    assert!(
+        err(json!({"cache": {"database": {"postgres": {"url": "mysql://x"}}}}))
+            .contains("cache.database.postgres.url")
+    );
+    assert!(err(json!({"cache": {"database": {"postgres": {}}}})).contains("is required"));
 }

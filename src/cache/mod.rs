@@ -37,13 +37,13 @@ use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use tokio_util::task::TaskTracker;
 
-use crate::config::{CacheSettings, Registry};
+use crate::config::{CacheSettings, DatabaseSettings, Registry, StorageSettings};
 use crate::log::Logger;
 use crate::metrics::{Gauge, Metrics, labels};
 use crate::upstream::UpstreamError;
 use crate::util::{API_VERSION, Body, BoxError, empty, full, header_str, now_ms, response};
 use db::{Db, StatRow};
-use store::LocalStore;
+use store::{Opened, Store};
 use zerocopy::Regions;
 
 const TOUCH_INTERVAL: Duration = Duration::from_secs(60);
@@ -102,12 +102,13 @@ struct Flight {
 pub struct Cache {
     settings: RwLock<CacheSettings>,
     pub db: Db,
-    pub store: LocalStore,
+    pub store: Store,
     flights: Mutex<HashMap<String, Arc<Flight>>>,
     recently_served: Mutex<HashMap<String, Instant>>,
     last_touch: Mutex<HashMap<String, Instant>>,
     pending_stats: Mutex<HashMap<(String, String), (i64, i64)>>,
     evicting: AtomicBool,
+    orphan_grace: Mutex<i64>,
     serve_grace: Mutex<Duration>,
     tasks: TaskTracker,
     log: Arc<Logger>,
@@ -273,27 +274,28 @@ impl Cache {
         log: Arc<Logger>,
         metrics: Arc<Metrics>,
     ) -> Result<Arc<Cache>, String> {
-        let store = LocalStore::new(settings.dir.clone());
-        let fail = |e: String| {
-            format!(
-                "config: cache.storage.local.dir ({}) / cache.database.sqlite.path ({}): {e}. \
-                 Point them at a writable directory, or set cache: false",
-                settings.dir.display(),
-                settings.sqlite_path.display()
-            )
+        let what = settings.describe();
+        let hint = match (&settings.storage, &settings.database) {
+            (StorageSettings::Local { .. }, DatabaseSettings::Sqlite { .. }) => {
+                "Point cache.storage.local.dir and cache.database.sqlite.path at a writable directory, or set cache: false"
+            }
+            _ => "Check cache.storage and cache.database, or set cache: false",
         };
+        let fail = |e: String| format!("config: cache ({what}): {e}. {hint}");
+        let store = Store::new(&settings.storage).map_err(&fail)?;
         let r = if maintenance {
-            store.init()
+            store.init().await
         } else {
-            store.prepare()
+            store.prepare().await
         };
-        r.map_err(|e| fail(e.to_string()))?;
-        if let Some(parent) = settings.sqlite_path.parent()
+        r.map_err(&fail)?;
+        if let DatabaseSettings::Sqlite { path } = &settings.database
+            && let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent).map_err(|e| fail(e.to_string()))?;
         }
-        let db = Db::open(&settings.sqlite_path)
+        let db = Db::open(&settings.database)
             .await
             .map_err(|e| fail(e.to_string()))?;
         Ok(Arc::new(Cache {
@@ -305,6 +307,7 @@ impl Cache {
             last_touch: Mutex::new(HashMap::new()),
             pending_stats: Mutex::new(HashMap::new()),
             evicting: AtomicBool::new(false),
+            orphan_grace: Mutex::new(ORPHAN_GRACE_MS),
             serve_grace: Mutex::new(Duration::from_secs(600)),
             tasks: TaskTracker::new(),
             log,
@@ -320,7 +323,7 @@ impl Cache {
     pub fn update_settings(self: &Arc<Self>, next: &CacheSettings) -> Option<String> {
         {
             let cur = self.settings.read().unwrap();
-            if next.dir != cur.dir || next.sqlite_path != cur.sqlite_path {
+            if next.storage != cur.storage || next.database != cur.database {
                 return Some("a different cache directory or database needs a restart".into());
             }
         }
@@ -495,25 +498,6 @@ impl Cache {
                 return None;
             }
         };
-        // The object is opened before the response head exists, so a
-        // concurrent eviction cannot cut the body short (Z3).
-        let file = match File::open(self.store.path(digest)) {
-            Ok(f) => Arc::new(f),
-            Err(_) => {
-                // Deleted behind our back (by hand, or a failed eviction): forget it (C3).
-                self.log.warn(&format!(
-                    "[Cache] {digest} recorded but missing on disk; fetching again"
-                ));
-                let _ = self.db.delete(digest).await;
-                return None;
-            }
-        };
-        self.touch(digest, &reg.key, repo).await;
-        self.recently_served
-            .lock()
-            .unwrap()
-            .insert(digest.to_string(), Instant::now());
-
         let size = row.size.max(0) as u64;
         let etag = format!("\"{digest}\"");
         let mut headers: Vec<(&str, String)> = vec![
@@ -523,34 +507,70 @@ impl Cache {
             ("accept-ranges", "bytes".into()),
             ("etag", etag),
         ];
-        let (status, start, len) = match parse_range(range, size) {
-            RangeSpec::Unsatisfiable => {
-                headers.push(("content-range", format!("bytes */{size}")));
-                let h: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
-                return Some(Served {
-                    res: response(416, &h, empty()),
-                    outcome: Some("hit"),
-                    send: None,
-                });
-            }
+        let range = parse_range(range, size);
+        let (status, start, len) = match range {
+            RangeSpec::Unsatisfiable => (416, 0, 0),
             RangeSpec::Part(a, b) => {
                 headers.push(("content-range", format!("bytes {a}-{b}/{size}")));
                 (206, a, b - a + 1)
             }
             RangeSpec::Full => (200, 0, size),
         };
+        // The object is opened before the response head exists, so a
+        // concurrent eviction cannot cut the body short (Z3). A HEAD only
+        // needs to know that it is there.
+        let opened = if head || status == 416 {
+            self.store.exists(digest).await.map(|e| e.then_some(None))
+        } else {
+            self.store
+                .open(digest, start, len)
+                .await
+                .map(|o| o.map(Some))
+        };
+        let opened = match opened {
+            Ok(Some(o)) => o,
+            Ok(None) => {
+                // Deleted behind our back (by hand, or a failed eviction): forget it (C3).
+                self.log.warn(&format!(
+                    "[Cache] {digest} recorded but missing in storage; fetching again"
+                ));
+                let _ = self.db.delete(digest).await;
+                return None;
+            }
+            Err(e) => {
+                self.log.warn(&format!(
+                    "[Cache] {digest}: storage error, fetching from upstream: {e}"
+                ));
+                return None;
+            }
+        };
+        self.touch(digest, &reg.key, repo).await;
+        self.recently_served
+            .lock()
+            .unwrap()
+            .insert(digest.to_string(), Instant::now());
+
+        if status == 416 {
+            headers.push(("content-range", format!("bytes */{size}")));
+            let h: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            return Some(Served {
+                res: response(416, &h, empty()),
+                outcome: Some("hit"),
+                send: None,
+            });
+        }
         headers.push(("content-length", len.to_string()));
         let h: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let (body, send) = if head {
-            (empty(), None)
-        } else {
-            match zero_copy {
+        let (body, send) = match opened {
+            None => (empty(), None),
+            Some(Opened::File(file)) => match zero_copy {
                 Some(regions) if len >= ZERO_COPY_MIN => (
                     zerocopy::body(regions.clone(), file, start, len),
                     Some("sendfile"),
                 ),
                 _ => (file_body(file, start, len), Some("copy")),
-            }
+            },
+            Some(Opened::Body(b)) => (b, Some("copy")),
         };
         Some(Served {
             res: response(status, &h, body),
@@ -732,7 +752,7 @@ impl Cache {
             ));
             return false;
         }
-        if let Err(e) = self.store.write_object(digest, bytes) {
+        if let Err(e) = self.store.write_object(digest, bytes).await {
             self.log
                 .warn(&format!("[Cache] manifest not stored {digest}: {e}"));
             return false;
@@ -781,8 +801,8 @@ impl Cache {
             && let Some(media_type) = row.media_type
         {
             // A row without a media type is a layer or config: unknown as a manifest.
-            match std::fs::read(self.store.path(digest)) {
-                Ok(bytes) => {
+            match self.store.read_all(digest).await {
+                Ok(Some(bytes)) => {
                     self.touch(digest, &reg.key, repo).await;
                     self.recently_served
                         .lock()
@@ -805,11 +825,16 @@ impl Cache {
                         send,
                     });
                 }
-                Err(_) => {
+                Ok(None) => {
                     self.log.warn(&format!(
-                        "[Cache] {digest} recorded but missing on disk; fetching again"
+                        "[Cache] {digest} recorded but missing in storage; fetching again"
                     ));
                     let _ = self.db.delete(digest).await;
+                }
+                Err(e) => {
+                    self.log.warn(&format!(
+                        "[Cache] {digest}: storage error, fetching from upstream: {e}"
+                    ));
                 }
             }
         }
@@ -863,7 +888,7 @@ impl Cache {
     /// Delete one object: row first, so new requests miss; then the file (E4).
     pub async fn remove_blob(&self, digest: &str) -> Result<(), String> {
         self.db.delete(digest).await.map_err(|e| e.to_string())?;
-        self.store.remove(digest).map_err(|e| e.to_string())
+        self.store.remove(digest).await.map_err(|e| e.to_string())
     }
 
     /// Downloading here, or served within the grace period (E6).
@@ -881,14 +906,48 @@ impl Cache {
 
     /// LRU eviction down to 90 % of max_size, when over max_size (E1).
     pub async fn enforce_size(&self) {
-        if self.evicting.swap(true, Ordering::AcqRel) {
+        let Some(lock) = self.begin_eviction().await else {
             return;
-        }
+        };
         let r = self.enforce_size_inner().await;
-        self.evicting.store(false, Ordering::Release);
+        self.end_eviction(lock).await;
         if let Err(e) = r {
             self.log.error(&format!("[Cache] eviction failed: {e}"));
         }
+    }
+
+    /// One eviction at a time in this process, and with PostgreSQL in all
+    /// replicas (E3). None = someone else is evicting; skip this round.
+    async fn begin_eviction(&self) -> Option<db::SweepLock> {
+        if self.evicting.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        match self.db.try_sweep_lock().await {
+            Ok(Some(lock)) => Some(lock),
+            Ok(None) => {
+                self.log
+                    .debug("[Cache] another replica is evicting; skipped");
+                self.evicting.store(false, Ordering::Release);
+                None
+            }
+            Err(e) => {
+                self.log
+                    .warn(&format!("[Cache] eviction lock unavailable: {e}"));
+                self.evicting.store(false, Ordering::Release);
+                None
+            }
+        }
+    }
+
+    async fn end_eviction(&self, lock: db::SweepLock) {
+        lock.release().await;
+        self.evicting.store(false, Ordering::Release);
+    }
+
+    /// Test hook: how old (ms) an object without a row must be to count as an
+    /// orphan (E5). Negative values tolerate storage clocks running ahead.
+    pub fn set_orphan_grace_ms(&self, ms: i64) {
+        *self.orphan_grace.lock().unwrap() = ms;
     }
 
     async fn enforce_size_inner(&self) -> Result<(), String> {
@@ -960,8 +1019,9 @@ impl Cache {
     async fn remove_orphans(&self) -> Result<(), String> {
         let now = now_ms();
         let mut n = 0;
-        for (digest, mtime) in self.store.list() {
-            if now - mtime < ORPHAN_GRACE_MS || self.flights.lock().unwrap().contains_key(&digest) {
+        let orphan_grace = *self.orphan_grace.lock().unwrap();
+        for (digest, mtime) in self.store.list().await.map_err(|e| e.to_string())? {
+            if now - mtime < orphan_grace || self.flights.lock().unwrap().contains_key(&digest) {
                 continue;
             }
             if self
@@ -973,7 +1033,10 @@ impl Cache {
             {
                 continue;
             }
-            self.store.remove(&digest).map_err(|e| e.to_string())?;
+            self.store
+                .remove(&digest)
+                .await
+                .map_err(|e| e.to_string())?;
             n += 1;
         }
         if n > 0 {
@@ -991,15 +1054,22 @@ impl Cache {
             .lock()
             .unwrap()
             .retain(|_, t| t.elapsed() < grace);
+        let Some(lock) = self.begin_eviction().await else {
+            return;
+        };
         if let Err(e) = self.expire_old().await {
             self.log
                 .error(&format!("[Cache] sweep step max_age failed: {e}"));
         }
-        self.enforce_size().await;
+        if let Err(e) = self.enforce_size_inner().await {
+            self.log
+                .error(&format!("[Cache] sweep step max_size failed: {e}"));
+        }
         if let Err(e) = self.remove_orphans().await {
             self.log
                 .error(&format!("[Cache] sweep step orphans failed: {e}"));
         }
+        self.end_eviction(lock).await;
     }
 }
 
@@ -1087,6 +1157,7 @@ impl Download {
             self.cache
                 .store
                 .commit(&self.staging, &self.digest)
+                .await
                 .map_err(|e| Failure::Broken(e.to_string()))?;
             self.cache
                 .db

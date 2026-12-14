@@ -2,7 +2,7 @@
 
 mod support;
 
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use support::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -116,17 +116,14 @@ async fn c3_missing_object_is_a_miss() {
     let (fake, sf) = setup("").await;
     let data = bytes(5000, 3);
     let d = fill(&sf, &fake, &data).await;
-    std::fs::remove_file(cache(&sf).store.path(&d)).unwrap();
+    obj_delete(&sf, &d).await;
     fake.clear();
     let (s, _, b) = get(&blob_url(&sf, "library/a", &d, "docker.io"), None).await;
     assert_eq!((s, &b[..]), (200, &data[..]));
     assert_eq!(fake.count(Some("GET"), "/blobs/"), 1);
     assert!(sf.access_for("/blobs/").contains("cache=miss"));
     drain(&sf).await;
-    assert!(
-        cache(&sf).store.path(&d).exists(),
-        "fetched again and stored"
-    );
+    assert!(obj_exists(&sf, &d).await, "fetched again and stored");
 }
 
 #[tokio::test]
@@ -140,13 +137,13 @@ async fn c4_corrupt_blobs_are_streamed_but_never_committed() {
     assert_ne!(&b[..], &data[..]);
     drain(&sf).await;
     assert!(!present(&sf, &d).await);
-    assert!(!cache(&sf).store.path(&d).exists());
+    assert!(!obj_exists(&sf, &d).await);
     assert!(
         sf.lines()
             .iter()
             .any(|l| l.contains("not stored") && l.contains("digest mismatch"))
     );
-    let partial: Vec<_> = std::fs::read_dir(cache(&sf).store.partial_dir())
+    let partial: Vec<_> = std::fs::read_dir(cache(&sf).store.staging_dir())
         .unwrap()
         .collect();
     assert!(partial.is_empty(), "staging file removed");
@@ -212,12 +209,16 @@ async fn c6_single_flight_and_leader_survives_disconnect() {
 #[tokio::test]
 async fn c7_staging_is_cleared_at_startup() {
     let dir = tempfile::tempdir().unwrap();
-    let partial = dir.path().join("blobs/.partial");
-    std::fs::create_dir_all(&partial).unwrap();
-    std::fs::write(partial.join("leftover"), b"x").unwrap();
-    let sf = start_with("", dir, false).await;
-    assert!(!sf.dir.path().join("blobs/.partial/leftover").exists());
-    assert!(sf.dir.path().join("blobs/.partial").is_dir());
+    let cfg = config_in("", dir.path());
+    let staging = sailfish::cache::store::Store::new(&cfg.cache.as_ref().unwrap().storage)
+        .unwrap()
+        .staging_dir();
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::write(staging.join("leftover"), b"x").unwrap();
+    let sf = start_cfg(cfg, dir, false, sailfish::server::HEADER_READ_TIMEOUT).await;
+    assert!(!staging.join("leftover").exists());
+    assert!(staging.is_dir());
+    assert_eq!(cache(&sf).store.staging_dir(), staging);
 }
 
 #[tokio::test]
@@ -309,7 +310,7 @@ async fn e1_lru_eviction_down_to_90_percent() {
     cache(&sf).db.set_last_used(&b, 2000).await.unwrap();
     let c = fill(&sf, &fake, &bytes(8000, 7)).await;
     assert!(!present(&sf, &a).await, "least recently used goes first");
-    assert!(!cache(&sf).store.path(&a).exists());
+    assert!(!obj_exists(&sf, &a).await);
     assert!(
         present(&sf, &b).await && present(&sf, &c).await,
         "stops at 90 %"
@@ -367,34 +368,35 @@ async fn e4_rows_go_before_objects() {
     let d = fill(&sf, &fake, &bytes(3000, 3)).await;
     cache(&sf).remove_blob(&d).await.unwrap();
     assert!(!present(&sf, &d).await);
-    assert!(!cache(&sf).store.path(&d).exists());
+    assert!(!obj_exists(&sf, &d).await);
     // A row whose object cannot be deleted leaves an orphan, never a dangling row.
     let d2 = fill(&sf, &fake, &bytes(3000, 5)).await;
-    std::fs::remove_file(cache(&sf).store.path(&d2)).unwrap();
+    obj_delete(&sf, &d2).await;
     cache(&sf).remove_blob(&d2).await.unwrap();
     assert!(!present(&sf, &d2).await);
 }
 
 #[tokio::test]
 async fn e5_old_orphans_are_removed() {
-    let (_fake, sf) = setup("").await;
-    let store = &cache(&sf).store;
-    let old = sha256(b"old orphan");
-    let young = sha256(b"young orphan");
-    for d in [&old, &young] {
-        let p = store.path(d);
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(&p, b"x").unwrap();
-    }
-    let f = std::fs::File::options()
-        .write(true)
-        .open(store.path(&old))
+    let (fake, sf) = setup("").await;
+    let c = cache(&sf);
+    let kept = fill(&sf, &fake, &bytes(3000, 3)).await;
+    let orphan = sha256(b"orphan object");
+    c.store
+        .write_object(&orphan, b"orphan object")
+        .await
         .unwrap();
-    f.set_modified(SystemTime::now() - Duration::from_secs(7200))
-        .unwrap();
-    cache(&sf).sweep().await;
-    assert!(!store.path(&old).exists());
-    assert!(store.path(&young).exists(), "less than an hour old");
+    c.sweep().await;
+    assert!(obj_exists(&sf, &orphan).await, "less than an hour old");
+    // Every object counts as old now (storage clocks may run a little ahead).
+    c.set_orphan_grace_ms(-60_000);
+    c.set_serve_grace(Duration::ZERO);
+    c.sweep().await;
+    assert!(!obj_exists(&sf, &orphan).await);
+    assert!(
+        obj_exists(&sf, &kept).await,
+        "objects with a row are never orphans"
+    );
 }
 
 #[tokio::test]
@@ -422,6 +424,10 @@ async fn zc_setup(extra: &str) -> (Fake, Sf) {
 #[tokio::test]
 async fn z1_large_hits_use_sendfile_small_ones_copy() {
     let (fake, sf) = zc_setup("").await;
+    if !local(&sf) {
+        eprintln!("skipped: zero-copy needs local storage ({})", backends());
+        return;
+    }
     let big = bytes(300_000, 7);
     let small = bytes(1000, 3);
     let db = fill(&sf, &fake, &big).await;
@@ -551,7 +557,7 @@ async fn z5_bytes_match_the_stored_object_on_every_path() {
     let (fake, sf) = zc_setup("").await;
     let big = bytes(1_000_000, 13);
     let d = fill(&sf, &fake, &big).await;
-    let stored = std::fs::read(cache(&sf).store.path(&d)).unwrap();
+    let stored = obj_bytes(&sf, &d).await;
     assert_eq!(stored, big);
     let url = blob_url(&sf, "library/a", &d, "docker.io");
     for (range, want) in [
@@ -566,7 +572,7 @@ async fn z5_bytes_match_the_stored_object_on_every_path() {
         let b = r.send().await.unwrap().bytes().await.unwrap();
         assert_eq!(&b[..], want, "{range:?}");
     }
-    if cfg!(target_os = "linux") {
+    if cfg!(target_os = "linux") && local(&sf) {
         assert!(sf.access_for(&d).contains("send=sendfile"));
     }
 }

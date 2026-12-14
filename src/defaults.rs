@@ -39,6 +39,8 @@ pub const DEFAULT_TRUSTED_PROXIES: &[&str] = &["127.0.0.1/32", "::1/128"];
 pub const DEFAULT_METRICS_ALLOW: &[&str] = &["127.0.0.1/32", "::1/128"];
 pub const DEFAULT_CACHE_DIR: &str = "/var/lib/sailfish/blobs";
 pub const DEFAULT_SQLITE_PATH: &str = "/var/lib/sailfish/cache.db";
+/// Where S3 downloads are staged and verified before the upload (C7).
+pub const DEFAULT_STAGING_DIR: &str = "/var/lib/sailfish/staging";
 pub const DEFAULT_MAX_SIZE: &str = "10GiB";
 pub const DEFAULT_MAX_AGE: &str = "7d";
 pub const DEFAULT_TOKEN_TTL: &str = "15m";

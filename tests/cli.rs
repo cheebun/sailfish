@@ -226,11 +226,10 @@ async fn l5_removal_deletes_rows_and_files() {
     pull(&e, "python:3", &[], false).await;
     let mut io = TestIo::default();
     let c = cli::open_for_cli(&e.cfg, &mut io).await.unwrap();
-    let path = c.store.path(&e.python_layer);
-    assert!(path.exists());
-    c.close().await;
+    assert!(c.store.exists(&e.python_layer).await.unwrap());
     run(&e, remove("python", true, true, false), &mut io).await;
-    assert!(!path.exists());
+    assert!(!c.store.exists(&e.python_layer).await.unwrap());
+    c.close().await;
     assert!(digests(&e).await.is_empty());
 }
 

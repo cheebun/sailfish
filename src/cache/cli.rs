@@ -336,11 +336,7 @@ async fn stats(cfg: &Config, cache: &Cache, io: &mut dyn CliIo) -> i32 {
     } else {
         0
     };
-    io.out(&format!(
-        "Cache:      {} (db {})",
-        c.dir.display(),
-        c.sqlite_path.display()
-    ));
+    io.out(&format!("Cache:      {}", c.describe()));
     io.out(&format!(
         "Objects:    {} ({} blobs, {} manifests)",
         s.objects,

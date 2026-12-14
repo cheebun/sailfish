@@ -24,3 +24,74 @@ jobs:
       - run: cargo test --locked
       # H1-H4 get their tests with the chart (Task 17).
       - run: scripts/rule-coverage.sh --except 'H1 H2 H3 H4'
+
+  # The whole suite again against S3 (RustFS) and PostgreSQL, alone and
+  # together (Task 15). tests/replicas.rs only runs in the s3+postgres leg.
+  backends:
+    needs: rust
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: s3+sqlite
+            s3: true
+            postgres: false
+          - name: local+postgres
+            s3: false
+            postgres: true
+          - name: s3+postgres
+            s3: true
+            postgres: true
+    name: backends (${{ matrix.name }})
+    services:
+      postgres:
+        image: postgres:18.7
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+      rustfs:
+        image: rustfs/rustfs:1.0.7
+        env:
+          RUSTFS_ACCESS_KEY: sailfish-ci
+          RUSTFS_SECRET_KEY: sailfish-ci-secret
+        ports:
+          - 9000:9000
+    env:
+      AWS_ACCESS_KEY_ID: sailfish-ci
+      AWS_SECRET_ACCESS_KEY: sailfish-ci-secret
+      AWS_DEFAULT_REGION: us-east-1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Create the test bucket
+        if: matrix.s3
+        run: |
+          for _ in $(seq 60); do
+            aws --endpoint-url http://127.0.0.1:9000 s3 mb s3://sailfish-test && break
+            sleep 2
+          done
+          aws --endpoint-url http://127.0.0.1:9000 s3 ls s3://sailfish-test
+      - name: cargo test
+        run: |
+          set -o pipefail
+          if [ "$S3" = true ]; then export SAILFISH_TEST_S3=http://sailfish-ci:sailfish-ci-secret@127.0.0.1:9000/sailfish-test; fi
+          if [ "$PG" = true ]; then export SAILFISH_TEST_POSTGRES_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres; fi
+          cargo test --locked -- --nocapture 2>&1 | tee test.log
+          # Prove the leg ran on its backends: replica tests are skipped elsewhere.
+          if [ "$S3" = true ] && [ "$PG" = true ]; then
+            if grep -q "skipped: needs SAILFISH_TEST_S3" test.log; then
+              echo "replica tests were skipped" >&2
+              exit 1
+            fi
+          fi
+        env:
+          S3: ${{ matrix.s3 }}
+          PG: ${{ matrix.postgres }}

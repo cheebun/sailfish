@@ -41,19 +41,14 @@ pub fn startup_line(cfg: &Config, objects: Option<(i64, i64)>) -> String {
     };
     let cache = match (&cfg.cache, objects) {
         (Some(c), Some((n, bytes))) => format!(
-            "local {} (sqlite {}), {n} objects / {:.1} MiB, max {}, age {}, zero-copy {}",
-            c.dir.display(),
-            c.sqlite_path.display(),
+            "{}, {n} objects / {:.1} MiB, max {}, age {}, zero-copy {}",
+            c.describe(),
             bytes as f64 / 1048576.0,
             c.max_size_text,
             c.max_age_text,
             if c.zero_copy { "on" } else { "off" }
         ),
-        (Some(c), None) => format!(
-            "local {} (sqlite {})",
-            c.dir.display(),
-            c.sqlite_path.display()
-        ),
+        (Some(c), None) => c.describe(),
         (None, _) => "off".into(),
     };
     let regs = format!(

@@ -513,8 +513,78 @@ pub struct Sf {
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
-/// Parse `yaml`, replace `{dir}` with `dir`, and point the cache into `dir`
-/// unless the YAML says otherwise.
+/// S3 under test: `SAILFISH_TEST_S3=http://<access>:<secret>@host:port/<bucket>`.
+/// Each call gets its own key prefix inside the bucket.
+pub fn test_s3(staging: &str) -> Option<Value> {
+    let raw = std::env::var("SAILFISH_TEST_S3")
+        .ok()
+        .filter(|s| !s.is_empty())?;
+    let u = reqwest::Url::parse(&raw)
+        .expect("SAILFISH_TEST_S3 must be http://key:secret@host:port/bucket");
+    let bucket = u.path().trim_matches('/').to_string();
+    let n: u64 = rand::random();
+    Some(json!({"s3": {
+        "endpoint": format!("{}://{}:{}", u.scheme(), u.host_str().unwrap(), u.port_or_known_default().unwrap()),
+        "region": "us-east-1",
+        "bucket": bucket,
+        "prefix": format!("test-{n:016x}"),
+        "force_path_style": true,
+        "access_key": u.username(),
+        "secret_key": u.password().unwrap_or(""),
+        "staging_dir": staging,
+    }}))
+}
+
+/// PostgreSQL under test: `SAILFISH_TEST_POSTGRES_URL`. Each call gets a fresh
+/// schema, selected through the connection's search_path.
+pub fn test_postgres() -> Option<Value> {
+    let url = std::env::var("SAILFISH_TEST_POSTGRES_URL")
+        .ok()
+        .filter(|s| !s.is_empty())?;
+    let n: u64 = rand::random();
+    let schema = format!("t_{n:016x}");
+    let (u, sch) = (url.clone(), schema.clone());
+    // Callers may be inside a runtime already; a thread of its own can block.
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            use sqlx::Connection;
+            let mut c = sqlx::PgConnection::connect(&u)
+                .await
+                .expect("SAILFISH_TEST_POSTGRES_URL reachable");
+            sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {sch}")))
+                .execute(&mut c)
+                .await
+                .unwrap();
+        });
+    })
+    .join()
+    .unwrap();
+    let sep = if url.contains('?') { '&' } else { '?' };
+    Some(json!({"postgres": {"url": format!("{url}{sep}options=-c%20search_path%3D{schema}")}}))
+}
+
+/// Which backends the tests run against, for skip messages.
+pub fn backends() -> String {
+    let s = if std::env::var("SAILFISH_TEST_S3").is_ok_and(|v| !v.is_empty()) {
+        "s3"
+    } else {
+        "local"
+    };
+    let d = if std::env::var("SAILFISH_TEST_POSTGRES_URL").is_ok_and(|v| !v.is_empty()) {
+        "postgres"
+    } else {
+        "sqlite"
+    };
+    format!("{s}+{d}")
+}
+
+/// Parse `yaml`, replace `{dir}` with `dir`, and point the cache at the
+/// backends under test (local + SQLite in `dir` unless SAILFISH_TEST_S3 /
+/// SAILFISH_TEST_POSTGRES_URL are set), unless the YAML names its own.
 pub fn config_in(yaml: &str, dir: &Path) -> Config {
     let d = dir.display().to_string();
     let text = yaml.replace("{dir}", &d);
@@ -525,10 +595,16 @@ pub fn config_in(yaml: &str, dir: &Path) -> Config {
     let m = v.as_object_mut().expect("mapping");
     let cache = m.entry("cache").or_insert_with(|| json!({}));
     if let Some(c) = cache.as_object_mut() {
-        c.entry("storage")
-            .or_insert_with(|| json!({"local": {"dir": format!("{d}/blobs")}}));
-        c.entry("database")
-            .or_insert_with(|| json!({"sqlite": {"path": format!("{d}/cache.db")}}));
+        if !c.contains_key("storage") {
+            let s = test_s3(&format!("{d}/staging"))
+                .unwrap_or_else(|| json!({"local": {"dir": format!("{d}/blobs")}}));
+            c.insert("storage".into(), s);
+        }
+        if !c.contains_key("database") {
+            let db = test_postgres()
+                .unwrap_or_else(|| json!({"sqlite": {"path": format!("{d}/cache.db")}}));
+            c.insert("database".into(), db);
+        }
     }
     config::from_value(&v, vec!["test".into()]).unwrap()
 }
@@ -733,4 +809,27 @@ impl TestIo {
     pub fn text(&self) -> String {
         self.out.join("\n")
     }
+}
+
+pub fn local(sf: &Sf) -> bool {
+    cache(sf).store.is_local()
+}
+
+pub async fn obj_exists(sf: &Sf, digest: &str) -> bool {
+    cache(sf).store.exists(digest).await.unwrap()
+}
+
+/// Delete an object behind sailfish's back (the row stays).
+pub async fn obj_delete(sf: &Sf, digest: &str) {
+    cache(sf).store.remove(digest).await.unwrap()
+}
+
+pub async fn obj_bytes(sf: &Sf, digest: &str) -> Vec<u8> {
+    cache(sf)
+        .store
+        .read_all(digest)
+        .await
+        .unwrap()
+        .expect("object present")
+        .to_vec()
 }
