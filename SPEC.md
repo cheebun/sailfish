@@ -58,8 +58,8 @@ Protocol (keep, legacy `auth.ts`): the client gets a `401` with a Bearer challen
 
 - A1 — Token endpoint, GET form: `Authorization: Basic base64(user:pass)`. Invalid base64, no `:`, or an empty username → unauthenticated (keep).
 - A2 — Token endpoint, POST form (containerd tries it first): `Content-Type` containing `application/x-www-form-urlencoded`, body ≤ 8192 bytes, `grant_type=password`, `username`, `password`. Anything else (including `refresh_token` grants) → unauthenticated (keep).
-- A3 — Success: `200`, `Content-Type: application/json`, `{"token":T,"access_token":T,"expires_in":900,"issued_at":"<RFC 3339>"}` (keep). Failure: `401`, `{"errors":[{"code":"UNAUTHORIZED"}]}`, `Www-Authenticate: Basic realm="sailfish"` (keep; realm renamed). With no users configured every token request fails (keep).
-- A4 — Token format: `v1.<payload>.<mac>`, payload = base64url (no padding) of `{"sub":<username>,"exp":<unix seconds>}`, mac = base64url HMAC-SHA256(token secret, payload). TTL 900 s. Verification checks the MAC (constant time) before parsing the payload, then `exp ≥ now` (keep). Tokens are not scoped: any valid token may pull from every allowed registry (keep).
+- A3 — Success: `200`, `Content-Type: application/json`, `{"token":T,"access_token":T,"expires_in":<token_ttl seconds, default 900>,"issued_at":"<RFC 3339>"}` (keep). Failure: `401`, `{"errors":[{"code":"UNAUTHORIZED"}]}`, `Www-Authenticate: Basic realm="sailfish"` (keep; realm renamed). With no users configured every token request fails (keep).
+- A4 — Token format: `v1.<payload>.<mac>`, payload = base64url (no padding) of `{"sub":<username>,"exp":<unix seconds>}`, mac = base64url HMAC-SHA256(token secret, payload). TTL `token_ttl` (default 15 min, 1 min to 24 h; owner decision 2026-12-14, implemented in mako first). Tokens are not stored, so removing a user or changing a password takes effect for outstanding tokens only when they expire. Verification checks the MAC (constant time) before parsing the payload, then `exp ≥ now` (keep). Tokens are not scoped: any valid token may pull from every allowed registry (keep).
 - A5 — Gate: with users configured, a `/v2` request without a valid `Authorization: Bearer <sailfish token>` → `401 UNAUTHORIZED` with `Www-Authenticate: Bearer realm="<origin>/auth/token",service="sailfish"`, plus `,scope="repository:<name>:pull"` when the path names a repository (keep).
 - A6 — Password comparison hashes both sides with SHA-256 and compares the digests in constant time; an unknown username is compared against a fixed decoy so unknown user and wrong password cost the same (keep).
 - A7 — Token secret: `token_secret` when configured (≥ 32 characters), else 32 random bytes from the OS RNG at startup. Replicas sharing a secret accept each other's tokens; without one, a restart invalidates outstanding tokens and clients silently re-authenticate (change).
@@ -165,6 +165,7 @@ public_origin: https://hub.example.com # optional override, see A8
 trusted_proxies: ["127.0.0.1/32", "::1/128"]  # whose X-Forwarded-For is believed, see O2 (P8)
 log_level: info                        # error | warn | info | debug | trace (P9)
 token_secret: "…"                      # ≥ 32 chars; or token_secret_file
+token_ttl: 15m                         # client token lifetime, 1m..24h (A4)
 
 users:                                 # non-empty ⇒ client authorization enforced
   - username: node-1
@@ -206,7 +207,7 @@ cache:                                 # absent ⇒ these defaults (K11); `cache
 - K2 — Any configuration error refuses to start with a message naming the key (keep: fail closed). Unknown keys are errors, so a leftover legacy `auth.mode` is rejected rather than ignored (keep).
 - K3 — Every secret-valued key `X` (`password`, `token_secret`, `access_key`, `secret_key`, `url`) has an alternative `X_file`: the file is read at startup and one trailing newline removed. Setting both is an error (P10).
 - K4 — `users`: unique non-empty usernames without `:`; passwords ≥ 16 characters (keep).
-- K5 — `token_secret` ≥ 32 characters (keep).
+- K5 — `token_secret` ≥ 32 characters (keep). `token_ttl` is an integer with `m`, `h` or `d`, between 1 minute and 24 hours (new).
 - K6 — `registries.<key>.auth` requires non-empty `users`; otherwise anyone could pull with the owner's account (keep).
 - K7 — Registry keys are lower-case `host[:port]`; two Docker Hub aliases in one file are an error; `endpoint` is an absolute `http(s)` URL without path; `direct` entries follow D3.
 - K8 — `cache`: at most one storage and one database (each defaults per K11); `max_size` is an integer with unit `B`, `KB`, `MB`, `GB`, `TB` (powers of 1000) or `KiB`, `MiB`, `GiB`, `TiB` (powers of 1024); `max_age` is `0` or an integer with `m`, `h` or `d`.
