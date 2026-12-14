@@ -1,0 +1,47 @@
+{{- include "sailfish.validate" . }}
+{{- $c := .Values.cache }}
+# Settings owned by the chart, loaded after the user's file (later files
+# replace whole top-level keys). Only paths: credentials stay in Secrets (H2).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "sailfish.fullname" . }}-chart
+  labels:
+    {{- include "sailfish.labels" . | nindent 4 }}
+data:
+  sailfish.yaml: |
+    listen: "[::]:8080"
+    token_secret_file: /etc/sailfish/token/{{ .Values.tokenSecret.key }}
+    {{- if not $c.enabled }}
+    cache: false
+    {{- else }}
+    cache:
+      max_size: {{ $c.maxSize | quote }}
+      max_age: {{ $c.maxAge | toString | quote }}
+      storage:
+        {{- if include "sailfish.s3" . }}
+        {{- $s3 := $c.storage.s3 }}
+        s3:
+          {{- with $s3.endpoint }}
+          endpoint: {{ . | quote }}
+          {{- end }}
+          region: {{ $s3.region | quote }}
+          bucket: {{ $s3.bucket | quote }}
+          prefix: {{ $s3.prefix | quote }}
+          force_path_style: {{ $s3.forcePathStyle }}
+          access_key_file: /etc/sailfish/s3/{{ $s3.accessKeyKey }}
+          secret_key_file: /etc/sailfish/s3/{{ $s3.secretKeyKey }}
+          staging_dir: /var/lib/sailfish/staging
+        {{- else }}
+        local:
+          dir: /var/lib/sailfish/blobs
+        {{- end }}
+      database:
+        {{- if include "sailfish.postgres" . }}
+        postgres:
+          url_file: /etc/sailfish/postgres/{{ $c.database.postgres.uriKey }}
+        {{- else }}
+        sqlite:
+          path: /var/lib/sailfish/db/cache.db
+        {{- end }}
+    {{- end }}

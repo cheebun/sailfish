@@ -17,13 +17,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # tests/chart.rs renders the chart (H1–H4).
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.3.2
       # rustup on the runner installs the toolchain pinned in rust-toolchain.toml
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       # On Linux the zero-copy tests also assert send=sendfile (Z5).
       - run: cargo test --locked
-      # H1-H4 get their tests with the chart (Task 17).
-      - run: scripts/rule-coverage.sh --except 'H1 H2 H3 H4'
+      - run: scripts/rule-coverage.sh
 
   # The whole suite again against S3 (RustFS) and PostgreSQL, alone and
   # together (Task 15). tests/replicas.rs only runs in the s3+postgres leg.
@@ -95,3 +98,70 @@ jobs:
         env:
           S3: ${{ matrix.s3 }}
           PG: ${{ matrix.postgres }}
+
+  # Lint, then install the chart in kind (local + SQLite) and pull a small
+  # public image's manifest and blob through it twice (Task 17).
+  chart:
+    needs: rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.3.2
+      - run: helm lint --strict charts/sailfish
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: sailfish:ci
+          # Shared with image.yml's amd64 leg.
+          cache-from: type=gha,scope=linux-amd64
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          node_image: kindest/node:v1.37.0
+          cluster_name: sailfish-ci
+      - name: Install and pull through sailfish
+        run: |
+          set -euo pipefail
+          dump() {
+            kubectl get pods,pvc -o wide || true
+            kubectl describe pod -l app.kubernetes.io/name=sailfish || true
+            kubectl logs -l app.kubernetes.io/name=sailfish --all-containers --tail=200 || true
+          }
+          trap 'dump' ERR
+          kind load docker-image sailfish:ci --name sailfish-ci
+          helm install sf charts/sailfish --set image.repository=sailfish --set image.tag=ci \
+            --set 'config.users[0].username=ci' --set 'config.users[0].password=ci-password' \
+            --wait --timeout 4m
+          kubectl port-forward svc/sf-sailfish 18080:80 >/dev/null 2>&1 &
+          B=http://127.0.0.1:18080
+          for _ in $(seq 30); do curl -fsS --max-time 2 $B/healthz >/dev/null 2>&1 && break; sleep 1; done
+          [[ $(curl -s -o /dev/null -w '%{http_code}' $B/v2/) == 401 ]]
+          tok=$(curl -fsS -u ci:ci-password $B/auth/token | jq -r .token)
+          A='Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json'
+          idx=$(curl -fsS --max-time 60 -H "Authorization: Bearer $tok" -H "$A" \
+            "$B/v2/library/busybox/manifests/latest?ns=docker.io")
+          # An index lists platforms; take linux/amd64, then its first layer.
+          if jq -e .manifests >/dev/null <<<"$idx"; then
+            m=$(jq -r '.manifests[] | select(.platform.os=="linux" and .platform.architecture=="amd64") | .digest' <<<"$idx" | head -1)
+            man=$(curl -fsS --max-time 60 -H "Authorization: Bearer $tok" -H "$A" "$B/v2/library/busybox/manifests/$m")
+          else
+            man=$idx
+          fi
+          layer=$(jq -r '.layers[0].digest' <<<"$man")
+          for n in 1 2; do
+            got=$(curl -fsS --max-time 120 -H "Authorization: Bearer $tok" "$B/v2/library/busybox/blobs/$layer" | sha256sum | cut -d' ' -f1)
+            [[ "sha256:$got" == "$layer" ]] || { echo "blob $n: digest mismatch" >&2; false; }
+          done
+          sleep 1
+          logs=$(kubectl logs deploy/sf-sailfish)
+          grep -q "path=/v2/library/busybox/blobs/$layer .*cache=miss" <<<"$logs"
+          grep -q "path=/v2/library/busybox/blobs/$layer .*cache=hit send=sendfile" <<<"$logs"
+          kubectl exec deploy/sf-sailfish -- sailfish cache stats
+          kubectl exec deploy/sf-sailfish -- sailfish cache list | grep -q docker.io/library/busybox

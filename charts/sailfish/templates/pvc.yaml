@@ -1,0 +1,35 @@
+{{- if include "sailfish.localStorage" . }}
+{{- $l := .Values.cache.storage.local }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "sailfish.fullname" . }}-blobs
+  labels:
+    {{- include "sailfish.labels" . | nindent 4 }}
+spec:
+  accessModes: [ReadWriteOnce]
+  {{- with $l.storageClass }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $l.size }}
+{{- end }}
+{{- if include "sailfish.sqlite" . }}
+{{- $q := .Values.cache.database.sqlite }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "sailfish.fullname" . }}-sqlite
+  labels:
+    {{- include "sailfish.labels" . | nindent 4 }}
+spec:
+  accessModes: [ReadWriteOnce]
+  {{- with $q.storageClass }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $q.size }}
+{{- end }}

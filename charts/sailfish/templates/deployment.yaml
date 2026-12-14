@@ -1,0 +1,184 @@
+{{- include "sailfish.validate" . }}
+{{- $c := .Values.cache }}
+{{- $pvc := or (include "sailfish.localStorage" .) (include "sailfish.sqlite" .) }}
+{{- $configPath := "/etc/sailfish/chart/sailfish.yaml" }}
+{{- if include "sailfish.userConfig" . }}
+{{- $configPath = printf "/etc/sailfish/user/sailfish.yaml:%s" $configPath }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "sailfish.fullname" . }}
+  labels:
+    {{- include "sailfish.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  strategy:
+    # A ReadWriteOnce volume can be attached to one pod at a time.
+    type: {{ ternary "Recreate" "RollingUpdate" (not (empty $pvc)) }}
+  selector:
+    matchLabels:
+      {{- include "sailfish.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ printf "%s%s" (include (print $.Template.BasePath "/secret-config.yaml") .) (include (print $.Template.BasePath "/configmap.yaml") .) | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "sailfish.labels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      # Graceful shutdown drains for at most 25 s (T3).
+      terminationGracePeriodSeconds: 30
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "sailfish.selectorLabels" . | nindent 14 }}
+      containers:
+        - name: sailfish
+          image: {{ include "sailfish.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            # So `kubectl exec … sailfish cache …` needs no flags (H).
+            - name: SAILFISH_CONFIG
+              value: {{ $configPath }}
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            {{- if include "sailfish.userConfig" . }}
+            - name: config
+              mountPath: /etc/sailfish/user
+              readOnly: true
+            {{- end }}
+            - name: chart-config
+              mountPath: /etc/sailfish/chart
+              readOnly: true
+            - name: token
+              mountPath: /etc/sailfish/token
+              readOnly: true
+            {{- if include "sailfish.localStorage" . }}
+            - name: blobs
+              mountPath: /var/lib/sailfish/blobs
+            {{- end }}
+            {{- if include "sailfish.s3" . }}
+            - name: staging
+              mountPath: /var/lib/sailfish/staging
+            - name: s3
+              mountPath: /etc/sailfish/s3
+              readOnly: true
+            {{- end }}
+            {{- if include "sailfish.sqlite" . }}
+            - name: sqlite
+              mountPath: /var/lib/sailfish/db
+            {{- end }}
+            {{- if include "sailfish.postgres" . }}
+            - name: postgres
+              mountPath: /etc/sailfish/postgres
+              readOnly: true
+            {{- end }}
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        {{- if include "sailfish.userConfig" . }}
+        - name: config
+          secret:
+            secretName: {{ .Values.existingConfigSecret | default (printf "%s-config" (include "sailfish.fullname" .)) }}
+            items:
+              - key: sailfish.yaml
+                path: sailfish.yaml
+        {{- end }}
+        - name: chart-config
+          configMap:
+            name: {{ include "sailfish.fullname" . }}-chart
+        - name: token
+          secret:
+            secretName: {{ include "sailfish.tokenSecretName" . }}
+            items:
+              - key: {{ .Values.tokenSecret.key }}
+                path: {{ .Values.tokenSecret.key }}
+        {{- if include "sailfish.localStorage" . }}
+        - name: blobs
+          persistentVolumeClaim:
+            claimName: {{ include "sailfish.fullname" . }}-blobs
+        {{- end }}
+        {{- if include "sailfish.s3" . }}
+        - name: staging
+          emptyDir:
+            sizeLimit: {{ $c.storage.s3.stagingSizeLimit }}
+        - name: s3
+          secret:
+            secretName: {{ $c.storage.s3.existingSecret }}
+            items:
+              - key: {{ $c.storage.s3.accessKeyKey }}
+                path: {{ $c.storage.s3.accessKeyKey }}
+              - key: {{ $c.storage.s3.secretKeyKey }}
+                path: {{ $c.storage.s3.secretKeyKey }}
+        {{- end }}
+        {{- if include "sailfish.sqlite" . }}
+        - name: sqlite
+          persistentVolumeClaim:
+            claimName: {{ include "sailfish.fullname" . }}-sqlite
+        {{- end }}
+        {{- if include "sailfish.postgres" . }}
+        - name: postgres
+          secret:
+            secretName: {{ $c.database.postgres.existingSecret }}
+            items:
+              - key: {{ $c.database.postgres.uriKey }}
+                path: {{ $c.database.postgres.uriKey }}
+        {{- end }}
+        - name: tmp
+          emptyDir: {}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

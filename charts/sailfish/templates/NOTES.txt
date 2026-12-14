@@ -1,0 +1,32 @@
+{{- $name := include "sailfish.fullname" . }}
+sailfish {{ .Chart.AppVersion }} is installed as {{ $name }} in {{ .Release.Namespace }}.
+
+{{- if .Values.httpRoute.enabled }}
+Exposed via HTTPRoute {{ $name }}{{ with .Values.httpRoute.hostnames }} for {{ join ", " . }}{{ end }}.
+{{- else if .Values.ingress.enabled }}
+Exposed via Ingress {{ $name }}.
+{{- else }}
+Try it:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ $name }} 8080:{{ .Values.service.port }}
+  curl http://127.0.0.1:8080/v2/
+{{- end }}
+
+k3s /etc/rancher/k3s/registries.yaml on every node (HTTPS in front of sailfish:
+clients send their password to it):
+  mirrors:
+    docker.io:
+      endpoint: ["https://<sailfish host>"]
+    ghcr.io:
+      endpoint: ["https://<sailfish host>"]
+  configs:
+    "<sailfish host>":
+      auth: {username: <user>, password: <password>}   # only when config.users is set
+
+{{- if .Values.cache.enabled }}
+
+Cache:
+  kubectl -n {{ .Release.Namespace }} exec deploy/{{ $name }} -- sailfish cache stats
+  kubectl -n {{ .Release.Namespace }} exec deploy/{{ $name }} -- sailfish cache list
+  kubectl -n {{ .Release.Namespace }} exec -it deploy/{{ $name }} -- sailfish cache remove <image>
+  kubectl -n {{ .Release.Namespace }} exec deploy/{{ $name }} -- sailfish cache pull nginx:1.27
+{{- end }}

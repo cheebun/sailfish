@@ -1,0 +1,114 @@
+# More than one replica needs the cache on S3 + PostgreSQL (or cache.enabled=false);
+# rendering fails otherwise.
+replicaCount: 1
+
+image:
+  repository: ghcr.io/cheebun/sailfish
+  # Empty: the chart appVersion.
+  tag: ""
+  # Set at release to the image index digest; when set it wins over tag.
+  digest: ""
+  pullPolicy: IfNotPresent
+
+# Needed while the ghcr.io package is private.
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+# sailfish configuration (sailfish.example.yaml in the repository), rendered
+# into a Secret: users, registries, public_origin, trusted_proxies, log_level,
+# token_ttl, metrics. `listen`, `token_secret` and `cache` are set by the chart
+# (from tokenSecret and cache below). Example:
+#   users:
+#     - {username: node-1, password: "at-least-8-chars"}
+#   registries:
+#     docker.io: {}
+#     ghcr.io: {}
+# The values file then holds passwords in plain text. When values are
+# committed to git, put sailfish.yaml into your own Secret (key sailfish.yaml)
+# and set existingConfigSecret instead.
+config: {}
+existingConfigSecret: ""
+
+# Client tokens are signed with this secret; all replicas share it. Empty
+# existingSecret: the chart generates one (48 random characters), keeps it
+# across upgrades and leaves it in place on uninstall.
+tokenSecret:
+  existingSecret: ""
+  key: token-secret
+
+cache:
+  enabled: true
+  maxSize: 10GiB
+  # 0 disables age-based expiry.
+  maxAge: 7d
+  storage:
+    # local: a PersistentVolumeClaim (one replica only). s3: any S3-compatible store.
+    type: local
+    local:
+      # maxSize plus room for downloads in progress.
+      size: 12Gi
+      storageClass: ""
+    s3:
+      # Empty: AWS S3 for the region.
+      endpoint: ""
+      region: ""
+      bucket: ""
+      prefix: blobs/
+      # true for RustFS, Garage, SeaweedFS and most self-hosted stores.
+      forcePathStyle: true
+      # Secret with the access and secret key (required).
+      existingSecret: ""
+      accessKeyKey: access-key
+      secretKeyKey: secret-key
+      # Downloads are verified on local disk before the upload (emptyDir).
+      stagingSizeLimit: 10Gi
+  database:
+    # sqlite: a PersistentVolumeClaim (one replica only). postgres: an existing database.
+    type: sqlite
+    sqlite:
+      size: 1Gi
+      storageClass: ""
+    postgres:
+      # Secret with the connection URL; a CloudNativePG <cluster>-app Secret works as is.
+      existingSecret: ""
+      uriKey: uri
+
+service:
+  type: ClusterIP
+  port: 80
+
+# Gateway API HTTPRoute (v1 Standard fields only).
+httpRoute:
+  enabled: false
+  annotations: {}
+  parentRefs: []
+  hostnames: []
+
+# Blob responses are large and slow: raise body-size and timeout limits and
+# turn off response buffering in your ingress controller (for ingress-nginx:
+# proxy-body-size "0", proxy-read-timeout "3600", proxy-buffering "off").
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: sailfish.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 32Mi
+  limits:
+    memory: 256Mi
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
