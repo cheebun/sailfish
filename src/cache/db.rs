@@ -3,8 +3,8 @@
 //! Every query is written once, with `$N` placeholders (both engines accept
 //! them), and runs on whichever pool is configured (`on_pool!`). Aggregates
 //! are cast to BIGINT so both engines return the same Rust type (PostgreSQL's
-//! `SUM(bigint)` is `numeric`). The SQLite schema is mako's, so a mako cache
-//! can be taken over as is.
+//! `SUM(bigint)` is `numeric`). Existing databases are upgraded in place,
+//! never recreated (C8): the production cache predates sailfish.
 
 use std::path::Path;
 use std::time::Duration;

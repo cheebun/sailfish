@@ -1,6 +1,6 @@
 name: ci
 
-# master only, like mako; images are built by image.yml.
+# master only; images are built by image.yml.
 on:
   push:
     branches: [master]

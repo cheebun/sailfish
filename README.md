@@ -30,9 +30,13 @@ Without a configuration file, sailfish uses these defaults:
 - the 25 built-in registries are allowed;
 - the cache is on, under `/var/lib/sailfish`, with a 10 GiB limit and a 7-day maximum age.
 
-Binary (Linux, from the GitHub release):
+Binary (glibc Linux, built on Debian 13; `ARCH` is one of amd64, arm64, armv7, riscv64, ppc64le, s390x):
 
 ```sh
+V=0.1.0 ARCH=amd64
+curl -fsSL --remote-name-all https://github.com/cheebun/sailfish/releases/download/v$V/sailfish-$V-linux-$ARCH.tar.gz{,.sha256}
+sha256sum -c sailfish-$V-linux-$ARCH.tar.gz.sha256
+tar -xzf sailfish-$V-linux-$ARCH.tar.gz sailfish && sudo install sailfish /usr/local/bin/
 sailfish --config /etc/sailfish/sailfish.yaml
 ```
 
@@ -165,12 +169,6 @@ NOTES after install print the `registries.yaml` snippet and the cache commands (
   Passwords, tokens and query strings are never logged.
 - **Health checks.** `/healthz` (process up) and `/readyz` (cache database answers).
 - **Metrics.** `/metrics` serves Prometheus metrics. It is off by default; enable it with `metrics: {enabled: true, allow: [...]}`.
-
-## Migrating from mako
-
-The configuration format is the same, so a mako `config.yaml` works as `sailfish.yaml`.
-
-The SQLite schema is the same too. To keep the cache, point `cache.storage.local.dir` and `cache.database.sqlite.path` at mako's `/var/lib/mako/blobs` and `/var/lib/mako/cache.db`.
 
 ## Development
 

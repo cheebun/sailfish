@@ -1,7 +1,7 @@
 # Implementation Plan: sailfish V1
 
 Source spec: [SPEC.md](../SPEC.md) (approved 2026-12-11). Intent: [docs/intent/sailfish.md](../docs/intent/sailfish.md).
-Tasks: [tasks/todo.md](todo.md). Legacy reference: `../mako` (`github.com/cheebun/mako`).
+Tasks: [tasks/todo.md](todo.md). Legacy: the Bun/TypeScript accelerator described in SPEC.md (source not published).
 
 ## Overview
 
@@ -55,8 +55,8 @@ Parallel-safe: 5 ∥ 6 ∥ 7 after Task 4; 9 ∥ 5–8; 13 ∥ 14 after Task 12.
 | Docker Hub rate limits in the CI kind test | Low | One small image; anonymous pull once per run |
 | `/var/lib/sailfish` not writable for the bare binary | Low | K11 error message names the fix; image ships the directory |
 
-## Open Questions
+## Open Questions (all resolved)
 
-1. **CI while private.** Run the 6-platform image matrix only on `workflow_dispatch` and releases until the repo is public? (Recommended; every push still runs fmt/clippy/test and the chart job.)
-2. **When to go public.** The intent says "only when everything is done". The HTTP chart repo needs Pages, which needs a public repo on the free plan. Proposed: public after Task 20 (real k3s acceptance) and before tagging v0.1.0.
-3. **Where Task 20 runs.** On the owner's k3s cluster, next to the legacy service (different hostname/port), with the owner running the cluster-side commands. The multi-replica part needs an S3 store and a PostgreSQL there (CloudNativePG / Garage or a cloud object store).
+1. **CI while private.** Run the 6-platform image matrix only on `workflow_dispatch` and releases until the repo is public? (Recommended; every push still runs fmt/clippy/test and the chart job.) **Resolved:** yes, as `image.yml` (image-relevant changes and by hand); kept after going public.
+2. **When to go public.** The intent says "only when everything is done". The HTTP chart repo needs Pages, which needs a public repo on the free plan. Proposed: public after Task 20 (real k3s acceptance) and before tagging v0.1.0. **Resolved:** v0.1.0 was released while still private, then the repository went public the same day (2026-12-15) after Task 20 passed.
+3. **Where Task 20 runs.** On the owner's k3s cluster, next to the legacy service (different hostname/port), with the owner running the cluster-side commands. The multi-replica part needs an S3 store and a PostgreSQL there (CloudNativePG / Garage or a cloud object store). **Resolved:** done on the owner's cluster with a temporary RustFS and a temporary CloudNativePG cluster, both removed afterwards.

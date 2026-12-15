@@ -1,8 +1,8 @@
 # Spec: sailfish — V1
 
-Status: **approved 2026-12-11.** Decisions taken while writing that went beyond the interview are listed under [Resolved Decisions](#resolved-decisions) and marked `(P<n>)` where they apply; the owner accepted all of them, P15 with a change (cache on by default).
+Status: **approved 2026-12-11; implemented, v0.1.0 released 2026-12-15** (every rule ID has a test, see `scripts/rule-coverage.sh`). Decisions taken while writing that went beyond the interview are listed under [Resolved Decisions](#resolved-decisions) and marked `(P<n>)` where they apply; the owner accepted all of them, P15 with a change (cache on by default).
 Intent: [docs/intent/sailfish.md](docs/intent/sailfish.md).
-Legacy reference: the Bun/TypeScript accelerator, now named mako (`../mako`, `github.com/cheebun/mako`). `legacy <file>` below means a file in its `src/` as of mako's `feat: init mako` commit; mako has since adopted this spec's configuration format, everything else described as legacy here still holds.
+Legacy: the Bun/TypeScript accelerator sailfish replaces. Its source is not published; this spec is the record of what it did. Every legacy behaviour is described in the text and accounted for in [Legacy Disposition](#legacy-disposition). sailfish replaced it in production on 2026-12-15, taking over its cache directory and SQLite database unchanged (C8).
 
 ## Objective
 
@@ -54,12 +54,12 @@ Users: the owner's k3s/containerd nodes and other self-hosters. Primary reader o
 
 Enabled exactly when `users` is non-empty (keep; the legacy `off`/`optional`/`enforce` modes are gone). With no users every `/v2` request is allowed.
 
-Protocol (keep, legacy `auth.ts`): the client gets a `401` with a Bearer challenge pointing at sailfish's own token endpoint, exchanges its username and password there for a short-lived sailfish token, and retries with that token. containerd performs this when `configs.<host>.auth` is set in k3s `registries.yaml`; it never sends credentials before being challenged.
+Protocol (keep): the client gets a `401` with a Bearer challenge pointing at sailfish's own token endpoint, exchanges its username and password there for a short-lived sailfish token, and retries with that token. containerd performs this when `configs.<host>.auth` is set in k3s `registries.yaml`; it never sends credentials before being challenged.
 
 - A1 — Token endpoint, GET form: `Authorization: Basic base64(user:pass)`. Invalid base64, no `:`, or an empty username → unauthenticated (keep).
 - A2 — Token endpoint, POST form (containerd tries it first): `Content-Type` containing `application/x-www-form-urlencoded`, body ≤ 8192 bytes, `grant_type=password`, `username`, `password`. Anything else (including `refresh_token` grants) → unauthenticated (keep).
 - A3 — Success: `200`, `Content-Type: application/json`, `{"token":T,"access_token":T,"expires_in":<token_ttl seconds, default 900>,"issued_at":"<RFC 3339>"}` (keep). Failure: `401`, `{"errors":[{"code":"UNAUTHORIZED"}]}`, `Www-Authenticate: Basic realm="sailfish"` (keep; realm renamed). With no users configured every token request fails (keep).
-- A4 — Token format: `v1.<payload>.<mac>`, payload = base64url (no padding) of `{"sub":<username>,"exp":<unix seconds>}`, mac = base64url HMAC-SHA256(token secret, payload). TTL `token_ttl` (default 15 min, 1 min to 24 h; owner decision 2026-12-14, implemented in mako first). Tokens are not stored, so removing a user or changing a password takes effect for outstanding tokens only when they expire. Verification checks the MAC (constant time) before parsing the payload, then `exp ≥ now` (keep). Tokens are not scoped: any valid token may pull from every allowed registry (keep).
+- A4 — Token format: `v1.<payload>.<mac>`, payload = base64url (no padding) of `{"sub":<username>,"exp":<unix seconds>}`, mac = base64url HMAC-SHA256(token secret, payload). TTL `token_ttl` (default 15 min, 1 min to 24 h; owner decision 2026-12-14). Tokens are not stored, so removing a user or changing a password takes effect for outstanding tokens only when they expire. Verification checks the MAC (constant time) before parsing the payload, then `exp ≥ now` (keep). Tokens are not scoped: any valid token may pull from every allowed registry (keep).
 - A5 — Gate: with users configured, a `/v2` request without a valid `Authorization: Bearer <sailfish token>` → `401 UNAUTHORIZED` with `Www-Authenticate: Bearer realm="<origin>/auth/token",service="sailfish"`, plus `,scope="repository:<name>:pull"` when the path names a repository (keep).
 - A6 — Password comparison hashes both sides with SHA-256 and compares the digests in constant time; an unknown username is compared against a fixed decoy so unknown user and wrong password cost the same (keep).
 - A7 — Token secret: `token_secret` when configured (≥ 32 characters), else 32 random bytes from the OS RNG at startup. Replicas sharing a secret accept each other's tokens; without one, a restart invalidates outstanding tokens and clients silently re-authenticate (change).
@@ -100,12 +100,12 @@ On by default (P15): when the `cache` section is absent, the defaults in K11 app
 - C5 — Miss with `HEAD`, or with `Range`: proxied, nothing cached.
 - C6 — Single flight per replica: while a leader downloads a digest, further requests for it on the same replica follow the staging file as it grows instead of contacting the upstream (P12). If the leader fails, followers fail with the same error. The leader keeps downloading after its own client disconnects, so the object still gets cached. Across replicas there is no locking: two replicas may download the same blob; both commits store identical content and the metadata insert is idempotent.
 - C7 — Staging: for `local` storage under `<dir>/.partial/` (same filesystem, so commit is a rename); for `s3` under `<staging_dir>/.partial/` (default `staging_dir` `/var/lib/sailfish/staging`), verified there, then uploaded (one PUT up to 32 MiB, multipart above). Everything under the staging location is deleted at startup. The server checks at startup that the bucket can be listed, so a missing bucket or wrong credentials refuse to start (K2).
-- C8 — Metadata (SQLite or PostgreSQL, same logical schema; idempotent `CREATE … IF NOT EXISTS` statements embedded in the binary and applied at startup, on PostgreSQL under an advisory lock so replicas starting together do not race; the SQLite schema is mako's):
+- C8 — Metadata (SQLite or PostgreSQL, same logical schema; idempotent `CREATE … IF NOT EXISTS` statements embedded in the binary and applied at startup, on PostgreSQL under an advisory lock so replicas starting together do not race). Existing databases are upgraded in place at startup, never recreated: the production cache was created by the legacy accelerator with this SQLite schema and taken over unchanged, and databases from before C10 get the missing `media_type` column. A schema change that cannot be applied in place to an existing database is a breaking change. Tables:
   - `blobs(digest PK, size, created_at, last_used_at, media_type)` — `media_type` is set for manifests (C10), null for layers and configs.
   - `stats(kind, outcome, requests, bytes, PK(kind, outcome))` — persisted request counters for `cache stats` (L6), flushed every minute.
   - `blob_refs(digest, registry, repository, last_used_at, PK(digest, registry, repository))` — `registry` is the canonical key (`docker.io`), `repository` the name after G4.
 - C9 — The cache stores whatever an allowed client can pull: a blob fetched once with upstream credentials can be served to any client of any registry that asks for that digest. Acceptable because upstream credentials require client authorization (K6) and digests are not guessable (intent, accepted 2026-12-11).
-- C10 — Manifests by digest (owner decision 2026-12-14, implemented in mako first). A manifest `GET` by `sha256` digest is cached like a blob: verified against the digest, at most 4 MiB, stored in the same content-addressed store with its `Content-Type` as `media_type`; a hit answers with that type, `Content-Length` and `Docker-Content-Digest` without contacting the upstream, `HEAD` included. A manifest `GET` by tag always goes upstream (tags move) and is relayed unchanged, but its bytes are also stored under their own digest (unless the upstream announced a different `Docker-Content-Digest`), so the by-digest request containerd sends next is a hit. A cached object without `media_type` (a layer or config) is never served as a manifest. Saves upstream manifest requests, which Docker Hub counts against its pull limit.
+- C10 — Manifests by digest (owner decision 2026-12-14). A manifest `GET` by `sha256` digest is cached like a blob: verified against the digest, at most 4 MiB, stored in the same content-addressed store with its `Content-Type` as `media_type`; a hit answers with that type, `Content-Length` and `Docker-Content-Digest` without contacting the upstream, `HEAD` included. A manifest `GET` by tag always goes upstream (tags move) and is relayed unchanged, but its bytes are also stored under their own digest (unless the upstream announced a different `Docker-Content-Digest`), so the by-digest request containerd sends next is a hit. A cached object without `media_type` (a layer or config) is never served as a manifest. Saves upstream manifest requests, which Docker Hub counts against its pull limit.
 
 ### Zero-copy Hits (Z)
 
@@ -215,7 +215,7 @@ cache:                                 # absent ⇒ these defaults (K11); `cache
 - K1 — Location: `--config <path>` (repeatable) or `SAILFISH_CONFIG` (`:`-separated list). Several files are merged by top-level key, later files replacing earlier ones (P10; the chart uses this to add its own settings to the user's file). No file given → built-in defaults: no users (anyone may pull), Appendix A registries, cache on with the K11 defaults (P15). A given file that does not exist → refuse to start.
 - K2 — Any configuration error refuses to start with a message naming the key (keep: fail closed). Unknown keys are errors, so a leftover legacy `auth.mode` is rejected rather than ignored (keep).
 - K3 — Every secret-valued key `X` (`password`, `token_secret`, `access_key`, `secret_key`, `url`) has an alternative `X_file`: the file is read at startup and one trailing newline removed. Setting both is an error (P10).
-- K4 — `users`: unique non-empty usernames without `:`; passwords ≥ 8 characters (change: lowered from the legacy 16 by owner decision 2026-12-14, mako 1.0.1).
+- K4 — `users`: unique non-empty usernames without `:`; passwords ≥ 8 characters (change: lowered from the legacy 16 by owner decision 2026-12-14).
 - K5 — `token_secret` ≥ 32 characters (keep). `token_ttl` is an integer with `m`, `h` or `d`, between 1 minute and 24 hours (new).
 - K6 — `registries.<key>.auth` requires non-empty `users`; otherwise anyone could pull with the owner's account (keep).
 - K7 — Registry keys are lower-case `host[:port]`; two Docker Hub aliases in one file are an error; `endpoint` is an absolute `http(s)` URL without path; `direct` entries follow D3.
@@ -283,28 +283,28 @@ cache:
 
 ## Legacy Disposition
 
-| Legacy behaviour (file) | Disposition |
+| Legacy behaviour | Disposition |
 |---|---|
-| `?ns=` selects upstream, default Docker Hub, hard-coded 50-host allow-list (`utils/registry.ts`, `constants.ts`) | keep G1; list becomes config with default (G2); 23 non-registry hosts removed from the default (Appendix A) |
-| Docker Hub `library/` prefix (`fetch.ts`) | keep G4 (component count instead of string prefix) |
-| `%3A` → `%3Alibrary%2F` query rewrite for `/token` (`fetch.ts`) | drop with the `/token` passthrough (P1) |
-| `/token` paths proxied to `auth.docker.io`; upstream `Www-Authenticate` realm rewritten to the accelerator (`handlers/token.ts`, `handlers/proxy.ts`) | drop (P1): clients never receive upstream challenges |
-| `/v2/` proxied upstream, answered locally only for authenticated clients (`fetch.ts`) | change R4 |
-| Pre-emptive token fetch from `AUTH_SERVERS` (Docker Hub, ghcr.io); other registries anonymous unless a credential triggered challenge discovery (`handlers/token.ts`) | change U3/U4 (P2) |
-| Upstream credentials per registry, require client auth (`config.ts`) | keep U3, K6 |
-| Registries with credentials auto-added to allow-list (`config.ts`) | change: allow-list is explicit (G2) |
-| Client auth Basic/POST → HMAC bearer, 15 min, constant-time compare, decoy (`auth.ts`) | keep A1–A6 |
-| `AUTH_MODE` off/optional/enforce; YAML `mode` rejected (`config.ts`) | drop; users present ⇒ enforced (A, K2) |
+| `?ns=` selects upstream, default Docker Hub, hard-coded 50-host allow-list | keep G1; list becomes config with default (G2); 23 non-registry hosts removed from the default (Appendix A) |
+| Docker Hub `library/` prefix | keep G4 (component count instead of string prefix) |
+| `%3A` → `%3Alibrary%2F` query rewrite for `/token` | drop with the `/token` passthrough (P1) |
+| `/token` paths proxied to `auth.docker.io`; upstream `Www-Authenticate` realm rewritten to the accelerator | drop (P1): clients never receive upstream challenges |
+| `/v2/` proxied upstream, answered locally only for authenticated clients | change R4 |
+| Pre-emptive token fetch from `AUTH_SERVERS` (Docker Hub, ghcr.io); other registries anonymous unless a credential triggered challenge discovery | change U3/U4 (P2) |
+| Upstream credentials per registry, require client auth | keep U3, K6 |
+| Registries with credentials auto-added to allow-list | change: allow-list is explicit (G2) |
+| Client auth Basic/POST → HMAC bearer, 15 min, constant-time compare, decoy | keep A1–A6 |
+| `AUTH_MODE` off/optional/enforce; YAML `mode` rejected | drop; users present ⇒ enforced (A, K2) |
 | Signing key from file, ≥ 32 chars, required | change A7 (optional, random default) |
-| Per-request public origin, `public_origin` override (`auth.ts`) | keep A8 |
-| Client `Authorization` never forwarded (`utils/headers.ts`) | keep A9/U2 |
+| Per-request public origin, `public_origin` override | keep A8 |
+| Client `Authorization` never forwarded | keep A9/U2 |
 | Forwarded request headers incl. `Accept-Encoding`, `X-Amz-Content-Sha256`; request bodies forwarded; all methods | change U1/U2, R8 |
-| CDN redirects for `.docker.com`/`.githubusercontent.com`/`.pkg.dev` fetched by the accelerator with `Cache-Control: max-age=1500`; other redirects passed through (`handlers/proxy.ts`) | change D1–D3 |
+| CDN redirects for `.docker.com`/`.githubusercontent.com`/`.pkg.dev` fetched by the accelerator with `Cache-Control: max-age=1500`; other redirects passed through | change D1–D3 |
 | `access-control-allow-origin: *` on responses | drop (P5) |
-| Browser search page, `/api/search`, Docker Hub API proxy (`handlers/browser.ts`, `handlers/search.ts`, `templates/search.ts`) | drop |
-| Access log with rightmost-XFF from loopback only, sanitised fields (`utils/accesslog.ts`) | keep O1–O3; trust list configurable (P8) |
+| Browser search page, `/api/search`, Docker Hub API proxy | drop |
+| Access log with rightmost-XFF from loopback only, sanitised fields | keep O1–O3; trust list configurable (P8) |
 | Verbose `[Route]`/`[Token]`/`[Manifest]` console lines | change: `debug` level |
-| `HOST`/`PORT` env, `idleTimeout: 30`, `development: true` (`server.ts`) | change K1/K10, T2; `development` dropped |
+| `HOST`/`PORT` env, `idleTimeout: 30`, `development: true` | change K1/K10, T2; `development` dropped |
 | Legacy env config (`AUTH_*`, `PUBLIC_ORIGIN`, `CONFIG_FILE`) | drop K10 |
 
 ## Tech Stack
@@ -342,7 +342,7 @@ Builder `rust:1.100-slim-trixie`, runtime `gcr.io/distroless/cc-debian13:nonroot
 
 ## Build and Platforms
 
-Same as `cheebun/ip`: glibc build against Debian 13 in builder and runtime; multi-stage Dockerfile cross-compiling from `$BUILDPLATFORM`; the runtime image contains an empty `/var/lib/sailfish` owned by 65532 (K11); platforms linux/amd64, arm64, arm/v7, riscv64, ppc64le, s390x; `scripts/smoke.sh` runs each image under QEMU (starts as non-root, `/healthz`, `/v2/`).
+Same as `cheebun/ip`: glibc build against Debian 13 in builder and runtime; multi-stage Dockerfile cross-compiling from `$BUILDPLATFORM`; the runtime image contains an empty `/var/lib/sailfish` owned by 65532 (K11); platforms linux/amd64, arm64, arm/v7, riscv64, ppc64le, s390x; `scripts/smoke.sh` runs each image under QEMU without any configuration and checks: `/healthz`; `/readyz` (the default cache under `/var/lib/sailfish` is writable by 65532); `/v2/`; `403` for a registry outside the allow-list; the startup line; image user and architecture.
 
 ## Commands
 
@@ -352,6 +352,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test                                   # offline; S3/PostgreSQL tests skip unless configured
 SAILFISH_TEST_S3=… SAILFISH_TEST_POSTGRES_URL=… cargo test   # what CI runs
 helm lint --strict charts/sailfish
+scripts/rule-coverage.sh                     # every rule ID has a test
 ```
 
 ## Project Structure
@@ -373,15 +374,23 @@ src/auth.rs              → tokens, Basic/POST, gate, public origin (A)
 src/upstream/mod.rs      → client, header policy, challenge flow, token cache, redirects (U, D)
 src/cache/mod.rs         → lookup, single flight, tee, commit, manifests by digest, eviction (C, E)
 src/cache/zerocopy.rs    → zero-copy body, placeholder FIFO, connection I/O wrapper, sendfile (Z)
-src/cache/store.rs       → local storage (s3 added in Task 13)
-src/cache/db.rs          → sqlite metadata, schema applied at startup (postgres added in Task 14)
+src/cache/store.rs       → local / s3 storage, staging, commit (C7)
+src/cache/db.rs          → sqlite / postgres metadata, schema applied at startup, sweep lock (C8, E3)
 src/cache/cli.rs         → remove, clean, list, stats (L1–L6)
 src/cache/pull.rs        → cache pull (L7)
 src/accesslog.rs         → O1–O3
 scripts/rule-coverage.sh → rule IDs without a test
 tests/support/           → fake upstream registry, fake CDN, helpers
 tests/*.rs               → one file per rule group
-charts/sailfish/, scripts/smoke.sh, Dockerfile, .github/workflows/{ci,release}.yml
+tests/chart.rs           → the chart rendered with `helm template` (H)
+tests/replicas.rs        → two instances on S3 + PostgreSQL (A7, C6, E3)
+charts/sailfish/         → Helm chart (H)
+scripts/smoke.sh         → image smoke test, every platform
+Dockerfile, .dockerignore
+.github/workflows/       → ci.yml, image.yml, release.yml (see CI / Release)
+.github/dependabot.yml   → weekly Cargo and Actions updates
+release-please-config.json, .release-please-manifest.json, CHANGELOG.md
+sailfish.example.yaml    → annotated configuration (loaded by a test)
 docs/intent/sailfish.md, tasks/plan.md, tasks/todo.md
 ```
 
@@ -391,11 +400,19 @@ docs/intent/sailfish.md, tasks/plan.md, tasks/todo.md
 - Each rule ID has at least one test named after it. Highlights: A9 — the fake upstream records every request and the test asserts no client credential (Basic or sailfish token) ever arrives; C4 — a corrupt blob is streamed but never committed; C6 — concurrent requests cause one upstream fetch; E1/E2 — eviction order and the 90 % target with an injected clock; L — `remove`/`clean` against a pre-filled cache, including shared blobs, `--dry-run`, refusal without a terminal; K — every validation error names its key.
 - The cache tests run once per storage × database combination available: local + SQLite always; S3 and PostgreSQL when `SAILFISH_TEST_S3` / `SAILFISH_TEST_POSTGRES_URL` are set, otherwise they print how to start them and skip. CI provides both as service containers (decided 2026-12-14 by the owner: RustFS `rustfs/rustfs:1.0.7` for S3 and `postgres:18.7`). Each test gets its own key prefix in the bucket and its own PostgreSQL schema (via `search_path`), so tests run in parallel on one server. CI runs the whole suite three more times — s3+sqlite, local+postgres, s3+postgres — and the zero-copy tests that need a local file skip themselves on S3.
 - Multi-replica: two app instances sharing `token_secret`, S3 and PostgreSQL; a token from one is accepted by the other; a blob cached by one is a hit on the other.
-- Chart: CI renders defaults and every toggle, asserts the H1 failures, and installs the chart in kind, then pulls a small public image's manifest and blob through it with curl.
+- Chart: `tests/chart.rs` renders the chart with `helm template` for the default and every mode, asserts each H1 refusal, that credentials appear only in Secrets mounted as files (H2), that no store or database is deployed (H3) and the NOTES (H4). CI also installs the chart in kind with client authorization and pulls one image's layer twice through it (`cache=miss`, then `cache=hit send=sendfile`).
 
 ## CI / Release
 
-As in `cheebun/ip` (SPEC-helm-chart.md there): `ci.yml` runs fmt, clippy, test (with service containers), the 6-platform image matrix with smoke tests, and the chart job. `release.yml` on push to `master`: release-please (one version for `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md`, `Chart.yaml` `version`/`appVersion`) → test on the tag → images by digest + smoke → manifest list `:X.Y.Z` and `:sha-<short>` → chart with the digest pinned, pushed to `oci://ghcr.io/cheebun/charts/sailfish` and uploaded to the GitHub Release with `index.yaml` on `gh-pages` (`https://cheebun.github.io/sailfish`). No `latest`. One-time setup (owner confirms each command): `gh-pages` branch, Pages, package visibility.
+- `ci.yml`, on pushes and pull requests to `master`:
+  - `rust`: fmt, clippy `-D warnings`, `cargo test` (helm installed, so the chart tests run), `scripts/rule-coverage.sh`;
+  - `backends`: the whole suite again on s3+sqlite, local+postgres and s3+postgres against service containers (RustFS 1.0.7, PostgreSQL 18.7); the s3+postgres leg fails if the replica tests were skipped;
+  - `chart`: `helm lint --strict`, then the kind install described in Testing Strategy.
+- `image.yml`: the 6-platform image matrix with `scripts/smoke.sh` under QEMU, when the Dockerfile, Cargo files, toolchain or smoke script change, and by hand.
+- `release.yml`, on push to `master`: release-please (one version for `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md`, `Chart.yaml` `version`/`appVersion`) → test on the tag, including `sailfish --version` → per platform: image pushed by digest, smoke-tested, and the binary from that image attached to the GitHub Release as `sailfish-X.Y.Z-linux-<arch>.tar.gz` with a `.sha256` → manifest list `:X.Y.Z` and `:sha-<short>` (never `latest`) → chart with the image digest pinned, pushed to `oci://ghcr.io/cheebun/charts/sailfish`, uploaded to the GitHub Release, and indexed in `index.yaml` on `gh-pages` (`https://cheebun.github.io/sailfish`).
+- Releases are batched: merged changes collect in the open release PR, and nothing is released until that PR is merged.
+- Dependabot (`.github/dependabot.yml`) checks Cargo and GitHub Actions every Monday, in groups, with `fix(deps)` (released with the next release PR) and `ci(deps)` prefixes; security updates arrive at once.
+- Repository settings (done 2026-12-15): Actions may open pull requests; Pages from `gh-pages`; the repository and both packages public; secret scanning with push protection; Dependabot security updates.
 
 ## Boundaries
 
@@ -442,11 +459,11 @@ Recorded so they are not reintroduced; none is carried over.
 - The legacy allow-list contained 23 hostnames that are not registries (checked 2026-12-11 with DNS and `GET https://<host>/v2/`): the 16 `dkr.ecr.<region>.amazonaws.com` (no DNS; real ECR hosts are `<account-id>.dkr.ecr.<region>.amazonaws.com`), `hashicorp.docker.com` and `ocir.io` (no DNS; Oracle uses `<region-key>.ocir.io`), `ovh.io` (no answer), `harbor.io` (website, 404), `jfrog.io` (website redirect; JFrog uses `<company>.jfrog.io`), `rancher.io` (website redirect), `docker.pkg.dev` (redirect; Artifact Registry uses `<location>-docker.pkg.dev`). Removed from Appendix A by owner decision 2026-12-11; such registries are configured explicitly under `registries` with their real hostname.
 - `quay.io` token endpoint was wrong (`/v2/auth/token` → 404) until fixed on 2026-12-11; P2 removes the class of bug.
 - A relative `Location` threw and became a `500`; `Range` was not forwarded.
-- `server.ts` fails type-checking (`Server` needs a type argument); `dist/` holds two binaries of unknown provenance.
+- The legacy code did not type-check, and deployed binaries had no recorded provenance. sailfish binaries and images are built only by `release.yml` from a tagged commit, and the binary attached to a release is the one that passed `scripts/smoke.sh`.
 
 ## Out of Scope
 
-Caching manifests by tag or serving pulls while the upstream is down; `autoclean`; an admin API; cross-replica download locking; push (decided 2026-12-11: clients push to registries directly; supporting it would need path-based registry routing, because push does not use mirrors or send `ns`, plus per-user push permissions, because only the owner's upstream account could be used and A9 forbids forwarding client credentials); `/v2/_catalog` (would list every repository the owner's upstream account can see); bundling an object store or database in the chart; chart signing, Artifact Hub, HPA, ServiceMonitor, NetworkPolicy; changing the legacy service or its systemd + caddy deployment.
+Caching manifests by tag or serving pulls while the upstream is down; `autoclean`; an admin API; cross-replica download locking; push (decided 2026-12-11: clients push to registries directly; supporting it would need path-based registry routing, because push does not use mirrors or send `ns`, plus per-user push permissions, because only the owner's upstream account could be used and A9 forbids forwarding client credentials); `/v2/_catalog` (would list every repository the owner's upstream account can see); bundling an object store or database in the chart; chart signing, Artifact Hub, HPA, ServiceMonitor, NetworkPolicy.
 
 ## Appendix A: Default Registries
 

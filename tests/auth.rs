@@ -254,7 +254,7 @@ async fn a8_public_origin_from_headers_or_config() {
     );
 
     let pinned = start(&format!(
-        "{USERS}public_origin: https://hub.cheerlon.com/\n"
+        "{USERS}public_origin: https://pinned.example.com/\n"
     ))
     .await;
     let r = client()
@@ -265,7 +265,7 @@ async fn a8_public_origin_from_headers_or_config() {
         .unwrap();
     assert!(
         hv(r.headers(), "www-authenticate")
-            .starts_with("Bearer realm=\"https://hub.cheerlon.com/auth/token\"")
+            .starts_with("Bearer realm=\"https://pinned.example.com/auth/token\"")
     );
 }
 
