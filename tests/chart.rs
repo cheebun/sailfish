@@ -140,7 +140,12 @@ fn h1_resources_per_mode() {
     assert!(dep.contains("readOnlyRootFilesystem: true") && dep.contains("runAsUser: 65532"));
     assert!(dep.contains("path: /healthz") && dep.contains("path: /readyz"));
     assert!(dep.contains("topologyKey: kubernetes.io/hostname"));
-    assert!(dep.contains("image: ghcr.io/cheebun/sailfish:0.0.0"));
+    // release-please keeps Chart.yaml appVersion and Cargo.toml in step.
+    let image = format!(
+        "image: ghcr.io/cheebun/sailfish:{}",
+        env!("CARGO_PKG_VERSION")
+    );
+    assert!(dep.contains(&image), "{image}");
     assert!(!all.contains("kind: PodDisruptionBudget"));
     let cm = doc(&all, "ConfigMap", "t-sailfish-chart");
     assert!(
