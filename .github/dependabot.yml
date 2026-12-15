@@ -1,9 +1,12 @@
 version: 2
+# Weekly: merged updates collect in the release PR and ship when it is merged.
+# Security updates are not bound to this schedule.
 updates:
   - package-ecosystem: cargo
     directory: "/"
     schedule:
-      interval: daily
+      interval: weekly
+      day: monday
     # No delay: nothing auto-merges, so review is the gate. Security updates ignore cooldown anyway.
     cooldown:
       default-days: 0
@@ -25,7 +28,8 @@ updates:
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
-      interval: daily
+      interval: weekly
+      day: monday
     cooldown:
       default-days: 0
     groups:
