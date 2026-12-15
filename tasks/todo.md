@@ -158,7 +158,7 @@ Locally: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && carg
 
 ## Phase 6: Acceptance and publish *(owner confirms the exact commands)*
 
-- [ ] **Task 20: Real k3s acceptance**
+- [x] **Task 20: Real k3s acceptance** *(done 2026-12-15 with the v0.1.0 release image and chart on the owner's k3s (2 nodes), namespace `sailfish`, removed afterwards. Upstream docker.io went through mako (`endpoint: https://hub.cheerlon.com` + `auth`), because the cluster cannot reach Docker Hub directly. Nodes pulled with real containerd (`ctr image pull --hosts-dir`), without touching `registries.yaml`. Single replica, local + SQLite: busybox:1.36.1 from chn-cluster-03 all `cache=miss`, then from chn-cluster-02 all `cache=hit` (the large layer `send=sendfile`). Two replicas on RustFS 1.0.7 + a temporary CloudNativePG cluster (its `-app` Secret used as is), one pod per node: a token from one pod accepted by the other; a blob fetched through one pod was a `cache=hit` on the other. Success Criteria 3 and 4 met.)*
   - Description: Deploy the CI image with the chart next to the legacy service. Single replica on local-path + SQLite: one node pulls through sailfish with client authorization, a second node pulls the same image and hits the cache. Two replicas on S3 + PostgreSQL: a token issued by one replica is accepted by the other.
   - Acceptance: Success Criteria 3 and 4.
   - Depends on: 17, 18
