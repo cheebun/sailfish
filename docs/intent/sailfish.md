@@ -1,6 +1,6 @@
 # Intent: sailfish — self-hostable container registry accelerator
 
-Confirmed: 2026-12-11 (via interview). Replaces the Bun/TypeScript accelerator, since renamed mako (`github.com/cheebun/mako`, private), which stays in production and serves as the reference implementation until sailfish takes over.
+Confirmed: 2026-12-11 (via interview). Done 2026-12-15: v0.1.0 released, repository public, and sailfish replaced mako on the production host the same day, taking over its cache and SQLite database unchanged (owner decision; mako has been removed from the host). Replaces the Bun/TypeScript accelerator, since renamed mako (`github.com/cheebun/mako`, private), which stays in production and serves as the reference implementation until sailfish takes over.
 
 - **Outcome:** A Rust rewrite of the owner's pull-through registry accelerator, shipped the way `cheebun/ip` is: binary, 6-platform image, Helm chart, release-please. The spec first records what the legacy service does (each item marked keep / change / drop) plus the new features; the implementation follows the spec; `cargo test` checks it rule by rule.
 - **Users:** The owner's k3s/containerd nodes (pulling through the accelerator) and other self-hosters. Primary reader of the spec: the AI agents that implement and later change the code.

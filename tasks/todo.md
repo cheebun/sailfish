@@ -163,10 +163,10 @@ Locally: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && carg
   - Acceptance: Success Criteria 3 and 4.
   - Depends on: 17, 18
 
-- [ ] **Task 21: Go public + release v0.1.0**
+- [x] **Task 21: Go public + release v0.1.0** *(done 2026-12-15: v0.1.0 released from the private repo first (release PR #1; the tag was moved once, before anything was published, to include a test fix), then repository public, Pages on `gh-pages`, both ghcr packages public, Dependabot + secret scanning on. Verified anonymously: all 6 platforms of `ghcr.io/cheebun/sailfish:0.1.0`, `helm pull` from `oci://ghcr.io/cheebun/charts/sailfish` and from `https://cheebun.github.io/sailfish`)*
   - Description: Make the repo public (Q2), merge the release PR, watch the release; flip GHCR packages public if needed.
   - Acceptance: Success Criteria 1, 2, 5; anonymous `docker pull` for all 6 platforms; `helm pull` from both sources.
   - Depends on: 19, 20
 
 ### Checkpoint: Complete
-- [ ] All SPEC Success Criteria met
+- [x] All SPEC Success Criteria met *(2026-12-15)*
