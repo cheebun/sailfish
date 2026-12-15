@@ -1,2 +1,20 @@
 apiVersion: v1
-entries: {}
+entries:
+  sailfish:
+  - annotations:
+      licenses: MIT
+    apiVersion: v2
+    appVersion: 0.1.0
+    created: "2026-12-15T04:12:51.358770811Z"
+    description: Pull-through accelerator for container registries (Docker Hub, GHCR,
+      Quay, registry.k8s.io, ...) with a blob cache on local disk or S3.
+    digest: d4be61a4c6446aeac2f6e828b91f113de4dd913de02b7ea17b4b68182362eb60
+    home: https://github.com/cheebun/sailfish
+    name: sailfish
+    sources:
+    - https://github.com/cheebun/sailfish
+    type: application
+    urls:
+    - https://github.com/cheebun/sailfish/releases/download/v0.1.0/sailfish-chart-0.1.0.tgz
+    version: 0.1.0
+generated: "2026-12-15T04:12:51.357761533Z"
