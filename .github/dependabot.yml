@@ -1,0 +1,39 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: daily
+    # No delay: nothing auto-merges, so review is the gate. Security updates ignore cooldown anyway.
+    cooldown:
+      default-days: 0
+    # Groups apply to version updates only (applies-to default), so security updates stay ungrouped.
+    groups:
+      # hyper writev placeholder protocol (SPEC Z2): review these together; the Z5 tests guard them.
+      http:
+        patterns: ["hyper", "hyper-util", "http", "http-body", "http-body-util", "reqwest", "rustls", "bytes"]
+      tokio:
+        patterns: ["tokio", "tokio-util", "futures"]
+      storage:
+        patterns: ["sqlx", "object_store"]
+      cargo-deps:
+        patterns: ["*"]
+    # fix: the binary ships its dependencies, so a merged update goes into the next release PR.
+    commit-message:
+      prefix: "fix(deps)"
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: daily
+    cooldown:
+      default-days: 0
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: "ci(deps)"
+
+  # The Rust toolchain (rust-toolchain.toml) and the Docker base images
+  # (rust:1.100-slim-trixie, distroless cc-debian13) move together by hand:
+  # the builder image tag must match the pinned toolchain.
